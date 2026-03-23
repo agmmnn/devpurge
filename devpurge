@@ -1,0 +1,77 @@
+#!/bin/bash
+# ╔══════════════════════════════════════════╗
+# ║         devpurge — macOS Cleanup         ║
+# ╚══════════════════════════════════════════╝
+
+echo ""
+echo "🧹 devpurge starting..."
+echo ""
+
+# ── Package Managers ──────────────────────────────────────────────────────────
+echo "📦 Cleaning package managers..."
+
+npm cache clean --force
+npm cache verify
+yarn cache clean
+pnpm store prune
+pip cache purge
+poetry cache clear . --all
+composer global clear-cache
+
+echo "   ✓ Package managers cleaned"
+
+# ── Homebrew ──────────────────────────────────────────────────────────────────
+echo "🍺 Cleaning Homebrew..."
+
+brew cleanup -s
+brew cleanup
+brew cleanup --prune=all
+
+echo "   ✓ Homebrew cleaned"
+
+# ── Project Folders ───────────────────────────────────────────────────────────
+echo "📁 Removing node_modules, Rust target dirs, and build folders..."
+
+find . -name "node_modules" -type d -prune -exec rm -rf '{}' +
+find . -name ".next" -type d -prune -exec rm -rf '{}' +
+find . -name "target" -type d -prune -exec sh -c '[ -f "$(dirname {})/Cargo.toml" ] && rm -rf "{}"' \;
+
+echo "   ✓ Project folders cleaned"
+
+# ── Rust ──────────────────────────────────────────────────────────────────────
+echo "🦀 Cleaning Rust..."
+
+rm -rf ~/.cargo/registry/cache
+rm -rf ~/.cargo/registry/src
+
+echo "   ✓ Rust cleaned"
+
+# ── Global npm Packages (list only — uncomment to uninstall) ──────────────────
+echo "🌐 Global npm packages (review manually):"
+npm ls -g --depth=0
+# npm uninstall -g [package-name]
+
+# ── Docker ────────────────────────────────────────────────────────────────────
+echo "🐳 Cleaning Docker..."
+
+docker system prune -a --volumes -f
+docker image prune -f
+docker volume prune -f
+
+echo "   ✓ Docker cleaned"
+
+# ── System Logs & Temp Files ──────────────────────────────────────────────────
+echo "🗑️  Removing system logs and temp files..."
+
+sudo rm -rf /private/var/log/asl/*.asl
+rm -rf ~/Library/Logs/DiagnosticReports/*
+rm -rf ~/Library/Logs/CrashReporter/*
+rm -rf ~/Library/Caches/com.apple.dt.Xcode/Downloads/*
+rm -rf ~/Library/Caches/pip/*
+
+echo "   ✓ Logs and temp files cleaned"
+
+# ── Done ──────────────────────────────────────────────────────────────────────
+echo ""
+echo "✅ devpurge complete! Your disk thanks you."
+echo ""
