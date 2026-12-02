@@ -6,13 +6,25 @@ By default, `devpurge` only cleans **re-downloadable caches**—it never touches
 
 ## Install
 
+### Homebrew (recommended)
+
+```bash
+brew install agmmnn/tap/devpurge
+```
+
+### Single command (`curl`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/agmmnn/devpurge/master/devpurge -o /opt/homebrew/bin/devpurge && chmod +x /opt/homebrew/bin/devpurge
+```
+
+### From source
+
 ```bash
 git clone https://github.com/agmmnn/devpurge.git
 chmod +x devpurge/devpurge
 ln -s "$(pwd)/devpurge/devpurge" /usr/local/bin/devpurge
 ```
-
-Or drop `devpurge` directly into a directory on your `$PATH` (e.g. `~/scripts` or `~/.local/bin`).
 
 ## Usage
 
@@ -63,6 +75,7 @@ devpurge --all
 | `--list` | List all available modules |
 | `-y`, `--yes` | Skip confirmation prompts |
 | `-v`, `--verbose` | Show raw output from underlying tools |
+| `-V`, `--version` | Show version |
 | `-h`, `--help` | Show help |
 
 ## Safety
