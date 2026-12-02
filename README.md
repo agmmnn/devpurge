@@ -1,24 +1,44 @@
-# devpurge
+# 🧹 devpurge
 
-A safe, modular macOS CLI script to reclaim disk space from developer caches, build artifacts, and toolchains.
+**Reclaim gigabytes of macOS dev junk in seconds — without breaking your projects.**
 
-By default, `devpurge` only cleans **re-downloadable caches**—it never touches your project directories or Docker volumes unless you explicitly ask for them.
+Modern dev setups quietly hoard gigabytes across Bun, npm, uv, pnpm, Homebrew, Playwright, Xcode, and Docker. `devpurge` sweeps the safe, re-downloadable caches in one command, previews exactly how much space you'll get back, and keeps your active projects and local databases untouched unless you explicitly ask.
 
-## Install
+```text
+🧹 devpurge (DRY RUN — nothing will be deleted)
 
-### Homebrew (recommended)
+Caches & Toolchains
+  • npm            would free ~1.53 GB (~/.npm)
+  • pnpm           would prune store + clear cache (~210.1 MB)
+  • bun            would free ~2.53 GB (~/.bun/install/cache)
+  • uv             would free ~1.37 GB (~/.cache/uv)
+  • brew           would free ~210.7 MB (~/Library/Caches/Homebrew)
+  • playwright     would free ~1.32 GB
+  • electron       would free ~413.9 MB
+
+──────────────────────────────────────────
+Estimated reclaimable space: 7.56 GB
+```
+
+## ⚡ Install
 
 ```bash
 brew install agmmnn/tap/devpurge
 ```
 
-### Single command (`curl`)
+<details>
+<summary>Alternative: Single command (<code>curl</code>)</summary>
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/agmmnn/devpurge/master/devpurge -o /opt/homebrew/bin/devpurge && chmod +x /opt/homebrew/bin/devpurge
 ```
 
-### From source
+*(On Intel Macs or without Homebrew, install to `~/.local/bin/devpurge` or `/usr/local/bin/devpurge`.)*
+
+</details>
+
+<details>
+<summary>Alternative: Install from source</summary>
 
 ```bash
 git clone https://github.com/agmmnn/devpurge.git
@@ -26,51 +46,53 @@ chmod +x devpurge/devpurge
 ln -s "$(pwd)/devpurge/devpurge" /usr/local/bin/devpurge
 ```
 
-## Usage
+</details>
+
+## 🚀 Quick Start
 
 ```bash
-# Preview what would be cleaned (no files deleted)
+# 👀 See how much space you can reclaim first (deletes nothing)
 devpurge --dry-run
 
-# Clean safe developer caches (default)
+# 🧹 Clean safe, re-downloadable dev caches
 devpurge
 
-# Clean specific modules only
+# 🎯 Target only specific tools
 devpurge --only bun,uv,npm
 
-# Include deep caches (Playwright, Electron/node-gyp, Xcode DerivedData & simulators)
+# 🤿 Go deeper (Playwright browsers, Electron/node-gyp, Xcode DerivedData & old simulators)
 devpurge --deep
 
-# Clean project build/dependency folders untouched for 30+ days
+# 📁 Sweep stale build & dependency folders untouched for 30+ days
 devpurge --projects ~/Projects --days 30 --dry-run
 devpurge --projects ~/Projects --days 30
 
-# Clean safe caches + deep caches + Docker (keeps volumes) + system logs
+# 💥 Full sweep (safe caches + deep + Docker without volumes + crash logs)
 devpurge --all
 ```
 
-## Modules
+## 📦 What It Cleans
 
-| Scope | Modules |
+| Mode | Included Targets |
 | :--- | :--- |
 | **Default (safe caches)** | `npm`, `yarn`, `pnpm`, `bun`, `uv`, `pip`, `poetry`, `composer`, `brew`, `cargo`, `go`, `pod` |
-| **`--deep`** | `playwright`, `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable simulators) |
-| **`--docker`** | Unused containers, images, and build cache (volumes preserved unless `--docker-volumes` is also passed) |
-| **`--system`** | User crash/diagnostic logs (and ASL logs via `sudo` only if present) |
-| **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, Rust `target` (verified via sibling `Cargo.toml`) |
+| **`--deep`** | `playwright` (Chromium/WebKit/Puppeteer caches), `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable iOS simulators) |
+| **`--docker`** | Stopped containers, unused images, and build cache *(volumes stay safe unless `--docker-volumes` is passed)* |
+| **`--system`** | User crash & diagnostic reports *(and ASL logs via `sudo` only if present)* |
+| **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and Rust `target` *(verified via sibling `Cargo.toml`)* |
 
-## Options
+## 🛠️ Options
 
-| Flag | Description |
+| Flag | What it does |
 | :--- | :--- |
-| `-n`, `--dry-run` | Show estimated reclaimable space without deleting anything |
-| `--only <list>` | Run only comma-separated modules (e.g. `bun,uv,brew`) |
-| `--projects <dir>` | Clean project artifacts inside `<dir>` (refuses `/` and `$HOME`) |
+| `-n`, `--dry-run` | Preview reclaimable space without deleting anything |
+| `--only <list>` | Run only selected comma-separated modules (e.g. `bun,uv,brew`) |
+| `--projects <dir>` | Clean project artifacts inside `<dir>` *(refuses `/` and `$HOME`)* |
 | `--days <N>` | With `--projects`, only remove folders untouched for `N` days |
 | `--deep` | Include Playwright, Electron/node-gyp, and Xcode/simulator caches |
 | `--docker` | Prune unused Docker containers, images, and build cache |
-| `--docker-volumes` | Also prune unused Docker volumes (requires `--docker` + confirmation) |
-| `--system` | Clean crash/diagnostic logs |
+| `--docker-volumes` | Also prune unused Docker volumes *(requires `--docker` + confirmation)* |
+| `--system` | Clean crash and diagnostic logs |
 | `--all` | Run defaults + `--deep` + `--docker` + `--system` |
 | `--list` | List all available modules |
 | `-y`, `--yes` | Skip confirmation prompts |
@@ -78,9 +100,10 @@ devpurge --all
 | `-V`, `--version` | Show version |
 | `-h`, `--help` | Show help |
 
-## Safety
+## 🛡️ Built to Be Safe
 
-- **No accidental wipes:** `--projects` refuses `/` and `$HOME` (and system roots), and asks for confirmation when `--days` is `0`.
-- **Docker volumes protected:** `--docker` never removes volumes unless `--docker-volumes` is explicitly passed and confirmed.
-- **Shim-aware:** Verifies each CLI actually runs before invoking it, skipping uninstalled tools cleanly.
-- **Zero dependencies:** Pure Bash 3.2+ (works out of the box with macOS's default `/bin/bash`).
+* **👀 Preview before you purge:** `--dry-run` calculates exact sizes before touching disk.
+* **🚧 Guardrails on `--projects`:** Refuses `/` and `$HOME` (plus system roots) and prompts before deleting recent artifacts.
+* **🗄️ Local DBs stay intact:** `--docker` never wipes volumes unless you explicitly pass `--docker-volumes` and confirm.
+* **🧠 Shim-aware:** Detects whether each CLI actually works (handles Volta/asdf shims cleanly) and skips uninstalled tools without noise.
+* **🪶 Zero dependencies:** Pure Bash 3.2+ — works out of the box with macOS's built-in `/bin/bash`.
