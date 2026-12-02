@@ -1,77 +1,961 @@
-#!/bin/bash
-# ╔══════════════════════════════════════════╗
-# ║         devpurge — macOS Cleanup         ║
-# ╚══════════════════════════════════════════╝
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════════════╗
+# ║                devpurge — Safe macOS Dev Cleanup                 ║
+# ╚══════════════════════════════════════════════════════════════════╝
 
-echo ""
-echo "🧹 devpurge starting..."
-echo ""
+set -uo pipefail
 
-# ── Package Managers ──────────────────────────────────────────────────────────
-echo "📦 Cleaning package managers..."
+# ── Colors (disabled automatically when output is not a TTY) ──────────────────
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_CYAN=""
+fi
 
-npm cache clean --force
-npm cache verify
-yarn cache clean
-pnpm store prune
-pip cache purge
-poetry cache clear . --all
-composer global clear-cache
+# ── Configuration & Flags ─────────────────────────────────────────────────────
+DRY_RUN=0
+VERBOSE=0
+AUTO_YES=0
+DO_DEEP=0
+DO_DOCKER=0
+DO_DOCKER_VOLUMES=0
+DO_SYSTEM=0
+PROJECTS_DIR=""
+PROJECTS_DAYS=0
+ONLY_LIST=""
 
-echo "   ✓ Package managers cleaned"
+DEFAULT_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod"
+ALL_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod playwright electron xcode docker system"
 
-# ── Homebrew ──────────────────────────────────────────────────────────────────
-echo "🍺 Cleaning Homebrew..."
+TOTAL_ESTIMATED_KB=0
+CLEANED_COUNT=0
+SKIPPED_COUNT=0
+WARN_COUNT=0
 
-brew cleanup -s
-brew cleanup
-brew cleanup --prune=all
+# ── Helpers ───────────────────────────────────────────────────────────────────
+usage() {
+  cat <<'EOF'
+devpurge — Safe macOS developer cache & artifact cleanup
 
-echo "   ✓ Homebrew cleaned"
+Usage:
+  devpurge [options]
 
-# ── Project Folders ───────────────────────────────────────────────────────────
-echo "📁 Removing node_modules, Rust target dirs, and build folders..."
+Default (no flags):
+  Cleans safe, re-downloadable caches only:
+    npm, yarn, pnpm, bun, uv, pip, poetry, composer, brew, cargo, go, pod
+  Never deletes project folders or Docker volumes unless explicitly requested.
 
-find . -name "node_modules" -type d -prune -exec rm -rf '{}' +
-find . -name ".next" -type d -prune -exec rm -rf '{}' +
-find . -name "target" -type d -prune -exec sh -c '[ -f "$(dirname {})/Cargo.toml" ] && rm -rf "{}"' \;
+Options:
+  -n, --dry-run             Preview what would be cleaned and estimated sizes
+      --only <list>         Run only comma-separated modules (e.g. bun,uv,brew)
+      --projects <dir>      Clean build/dep dirs under <dir> (refuses / and $HOME)
+      --days <N>            With --projects, only clean dirs untouched for N days (default: 0)
+      --deep                Include Playwright, Electron/node-gyp, Xcode DerivedData & simulators
+      --docker              Prune unused Docker containers/images/cache (keeps volumes)
+      --docker-volumes      Also prune unused Docker volumes (requires --docker; DESTRUCTIVE)
+      --system              Clean user crash/diagnostic logs (and ASL logs if present)
+      --all                 Run defaults + --deep + --docker + --system
+                            (excludes --projects and --docker-volumes for safety)
+      --list                List all available module names
+  -y, --yes                 Skip confirmation prompts
+  -v, --verbose             Show raw output from cleanup commands
+  -h, --help                Show this help message
 
-echo "   ✓ Project folders cleaned"
+Examples:
+  devpurge --dry-run
+  devpurge --only bun,uv,npm
+  devpurge --deep
+  devpurge --projects ~/Documents/code --days 30 --dry-run
+EOF
+}
 
-# ── Rust ──────────────────────────────────────────────────────────────────────
-echo "🦀 Cleaning Rust..."
+fmt_kb() {
+  local kb="${1:-0}"
+  awk -v kb="$kb" 'BEGIN {
+    if (kb >= 1048576) printf "%.2f GB", kb / 1048576;
+    else if (kb >= 1024) printf "%.1f MB", kb / 1024;
+    else printf "%d KB", kb;
+  }'
+}
 
-rm -rf ~/.cargo/registry/cache
-rm -rf ~/.cargo/registry/src
+dir_kb() {
+  local total=0 p sz
+  for p in "$@"; do
+    [[ -n "$p" && -e "$p" ]] || continue
+    sz=$(du -sk "$p" 2>/dev/null | awk '{print $1}')
+    total=$((total + ${sz:-0}))
+  done
+  printf '%s' "$total"
+}
 
-echo "   ✓ Rust cleaned"
+avail_disk_kb() {
+  df -k / 2>/dev/null | awk 'NR==2 {print $4}'
+}
 
-# ── Global npm Packages (list only — uncomment to uninstall) ──────────────────
-echo "🌐 Global npm packages (review manually):"
-npm ls -g --depth=0
-# npm uninstall -g [package-name]
+has_working_cmd() {
+  local cmd="$1"
+  local flag="${2:---version}"
+  command -v "$cmd" >/dev/null 2>&1 || return 1
+  "$cmd" "$flag" >/dev/null 2>&1
+}
 
-# ── Docker ────────────────────────────────────────────────────────────────────
-echo "🐳 Cleaning Docker..."
+run_cmd() {
+  if [[ "$VERBOSE" -eq 1 ]]; then
+    "$@"
+  else
+    "$@" >/dev/null 2>&1
+  fi
+}
 
-docker system prune -a --volumes -f
-docker image prune -f
-docker volume prune -f
+log_section() {
+  printf '\n%s%s%s\n' "${C_BOLD}${C_CYAN}" "$1" "${C_RESET}"
+}
 
-echo "   ✓ Docker cleaned"
+log_ok() {
+  local name="$1" detail="$2"
+  printf '  %s✓%s %-14s %s\n' "${C_GREEN}" "${C_RESET}" "$name" "$detail"
+  CLEANED_COUNT=$((CLEANED_COUNT + 1))
+}
 
-# ── System Logs & Temp Files ──────────────────────────────────────────────────
-echo "🗑️  Removing system logs and temp files..."
+log_dry() {
+  local name="$1" detail="$2"
+  printf '  %s•%s %-14s %s\n' "${C_YELLOW}" "${C_RESET}" "$name" "$detail"
+}
 
-sudo rm -rf /private/var/log/asl/*.asl
-rm -rf ~/Library/Logs/DiagnosticReports/*
-rm -rf ~/Library/Logs/CrashReporter/*
-rm -rf ~/Library/Caches/com.apple.dt.Xcode/Downloads/*
-rm -rf ~/Library/Caches/pip/*
+log_skip() {
+  local name="$1" reason="$2"
+  printf '  %s⊘%s %-14s %s%s%s\n' "${C_DIM}" "${C_RESET}" "$name" "${C_DIM}" "$reason" "${C_RESET}"
+  SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+}
 
-echo "   ✓ Logs and temp files cleaned"
+log_warn() {
+  local name="$1" detail="$2"
+  printf '  %s!%s %-14s %s\n' "${C_RED}" "${C_RESET}" "$name" "$detail"
+  WARN_COUNT=$((WARN_COUNT + 1))
+}
 
-# ── Done ──────────────────────────────────────────────────────────────────────
-echo ""
-echo "✅ devpurge complete! Your disk thanks you."
-echo ""
+confirm() {
+  local prompt="$1"
+  if [[ "$AUTO_YES" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    return 1
+  fi
+  local reply
+  printf '%s%s [y/N]: %s' "${C_YELLOW}" "$prompt" "${C_RESET}"
+  read -r reply
+  [[ "$reply" == "y" || "$reply" == "Y" ]]
+}
+
+record_kb() {
+  local kb="${1:-0}"
+  if [[ "$kb" -gt 0 ]]; then
+    TOTAL_ESTIMATED_KB=$((TOTAL_ESTIMATED_KB + kb))
+  fi
+}
+
+clean_paths() {
+  local label="$1"
+  shift
+  local existing=() p
+  for p in "$@"; do
+    [[ -n "$p" && -e "$p" ]] && existing+=("$p")
+  done
+  if [[ "${#existing[@]}" -eq 0 ]]; then
+    log_skip "$label" "nothing to clean"
+    return 0
+  fi
+
+  local before_kb
+  before_kb=$(dir_kb "${existing[@]}")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "$label" "already empty"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "$label" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+
+  for p in "${existing[@]}"; do
+    rm -rf "$p" 2>/dev/null || true
+  done
+  local after_kb freed_kb
+  after_kb=$(dir_kb "${existing[@]}")
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "$label" "freed $(fmt_kb "$freed_kb")"
+}
+
+# Removes contents inside directories without deleting the directory itself
+clean_dir_contents() {
+  local label="$1"
+  shift
+  local targets=() d
+  for d in "$@"; do
+    [[ -n "$d" && -d "$d" ]] && targets+=("$d")
+  done
+  if [[ "${#targets[@]}" -eq 0 ]]; then
+    log_skip "$label" "nothing to clean"
+    return 0
+  fi
+
+  local before_kb
+  before_kb=$(dir_kb "${targets[@]}")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "$label" "already empty"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "$label" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+
+  for d in "${targets[@]}"; do
+    find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+  done
+  local after_kb freed_kb
+  after_kb=$(dir_kb "${targets[@]}")
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "$label" "freed $(fmt_kb "$freed_kb")"
+}
+
+# ── Module Cleaners ───────────────────────────────────────────────────────────
+
+mod_npm() {
+  if ! has_working_cmd npm; then
+    log_skip "npm" "not installed"
+    return 0
+  fi
+  local cache_dir
+  cache_dir=$(npm config get cache 2>/dev/null || echo "$HOME/.npm")
+  [[ -z "$cache_dir" || "$cache_dir" == "undefined" ]] && cache_dir="$HOME/.npm"
+  local before_kb
+  before_kb=$(dir_kb "$cache_dir/_cacache" "$cache_dir/_npx")
+  if [[ "$before_kb" -eq 0 ]]; then
+    before_kb=$(dir_kb "$cache_dir")
+  fi
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "npm" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "npm" "would free ~$(fmt_kb "$before_kb") ($cache_dir)"
+    return 0
+  fi
+  if run_cmd npm cache clean --force; then
+    local after_kb freed_kb
+    after_kb=$(dir_kb "$cache_dir/_cacache" "$cache_dir/_npx")
+    freed_kb=$((before_kb - after_kb))
+    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+    record_kb "$freed_kb"
+    log_ok "npm" "freed $(fmt_kb "$freed_kb")"
+  else
+    log_warn "npm" "cleanup failed"
+  fi
+}
+
+mod_yarn() {
+  if ! has_working_cmd yarn; then
+    log_skip "yarn" "not installed"
+    return 0
+  fi
+  local before_kb
+  before_kb=$(dir_kb "$HOME/Library/Caches/Yarn" "$HOME/.yarn/cache")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "yarn" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "yarn" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+  if run_cmd yarn cache clean; then
+    local after_kb freed_kb
+    after_kb=$(dir_kb "$HOME/Library/Caches/Yarn" "$HOME/.yarn/cache")
+    freed_kb=$((before_kb - after_kb))
+    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+    record_kb "$freed_kb"
+    log_ok "yarn" "freed $(fmt_kb "$freed_kb")"
+  else
+    log_warn "yarn" "cleanup failed"
+  fi
+}
+
+mod_pnpm() {
+  local pnpm_bin=""
+  if has_working_cmd pnpm; then
+    pnpm_bin="pnpm"
+  elif [[ -x "$HOME/Library/pnpm/pnpm" ]] && "$HOME/Library/pnpm/pnpm" --version >/dev/null 2>&1; then
+    pnpm_bin="$HOME/Library/pnpm/pnpm"
+  fi
+
+  local cache_kb store_kb total_kb
+  cache_kb=$(dir_kb "$HOME/Library/Caches/pnpm")
+  store_kb=$(dir_kb "$HOME/Library/pnpm/store" "$HOME/.pnpm-store")
+  total_kb=$((cache_kb + store_kb))
+
+  if [[ -z "$pnpm_bin" && "$cache_kb" -eq 0 ]]; then
+    log_skip "pnpm" "not installed"
+    return 0
+  fi
+  if [[ "$total_kb" -eq 0 ]]; then
+    log_skip "pnpm" "cache empty"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$cache_kb"
+    if [[ -n "$pnpm_bin" ]]; then
+      log_dry "pnpm" "would prune store (store: $(fmt_kb "$store_kb")) + clear cache (~$(fmt_kb "$cache_kb"))"
+    else
+      log_dry "pnpm" "CLI unavailable; would clear metadata cache (~$(fmt_kb "$cache_kb"))"
+    fi
+    return 0
+  fi
+
+  if [[ -n "$pnpm_bin" ]]; then
+    run_cmd "$pnpm_bin" store prune || true
+  fi
+  if [[ -d "$HOME/Library/Caches/pnpm" ]]; then
+    rm -rf "$HOME/Library/Caches/pnpm" 2>/dev/null || true
+  fi
+
+  local after_kb freed_kb
+  after_kb=$(( $(dir_kb "$HOME/Library/Caches/pnpm") + $(dir_kb "$HOME/Library/pnpm/store" "$HOME/.pnpm-store") ))
+  freed_kb=$((total_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "pnpm" "freed $(fmt_kb "$freed_kb")"
+}
+
+mod_bun() {
+  if ! has_working_cmd bun; then
+    log_skip "bun" "not installed"
+    return 0
+  fi
+  local cache_dir
+  cache_dir=$(bun pm cache 2>/dev/null || echo "$HOME/.bun/install/cache")
+  [[ -z "$cache_dir" ]] && cache_dir="$HOME/.bun/install/cache"
+  local before_kb
+  before_kb=$(dir_kb "$cache_dir" "$HOME/Library/Caches/bun")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "bun" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "bun" "would free ~$(fmt_kb "$before_kb") ($cache_dir)"
+    return 0
+  fi
+  run_cmd bun pm cache rm || true
+  rm -rf "$HOME/Library/Caches/bun" 2>/dev/null || true
+  local after_kb freed_kb
+  after_kb=$(dir_kb "$cache_dir" "$HOME/Library/Caches/bun")
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "bun" "freed $(fmt_kb "$freed_kb")"
+}
+
+mod_uv() {
+  if ! has_working_cmd uv; then
+    log_skip "uv" "not installed"
+    return 0
+  fi
+  local cache_dir
+  cache_dir=$(uv cache dir 2>/dev/null || echo "$HOME/.cache/uv")
+  local before_kb
+  before_kb=$(dir_kb "$cache_dir")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "uv" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "uv" "would free ~$(fmt_kb "$before_kb") ($cache_dir)"
+    return 0
+  fi
+  if run_cmd uv cache clean; then
+    local after_kb freed_kb
+    after_kb=$(dir_kb "$cache_dir")
+    freed_kb=$((before_kb - after_kb))
+    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+    record_kb "$freed_kb"
+    log_ok "uv" "freed $(fmt_kb "$freed_kb")"
+  else
+    log_warn "uv" "cleanup failed"
+  fi
+}
+
+mod_pip() {
+  local before_kb
+  before_kb=$(dir_kb "$HOME/Library/Caches/pip" "$HOME/.cache/pip")
+  if [[ "$before_kb" -eq 0 ]]; then
+    if ! command -v pip3 >/dev/null 2>&1 && ! command -v pip >/dev/null 2>&1; then
+      log_skip "pip" "not installed"
+    else
+      log_skip "pip" "cache empty"
+    fi
+    return 0
+  fi
+  local pip_bin=""
+  if has_working_cmd pip3; then
+    pip_bin="pip3"
+  elif has_working_cmd pip; then
+    pip_bin="pip"
+  else
+    log_skip "pip" "not installed"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "pip" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+  run_cmd "$pip_bin" cache purge || true
+  local after_kb freed_kb
+  after_kb=$(dir_kb "$HOME/Library/Caches/pip" "$HOME/.cache/pip")
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "pip" "freed $(fmt_kb "$freed_kb")"
+}
+
+mod_poetry() {
+  local before_kb
+  before_kb=$(dir_kb "$HOME/Library/Caches/pypoetry")
+  if [[ "$before_kb" -eq 0 ]]; then
+    if ! command -v poetry >/dev/null 2>&1; then
+      log_skip "poetry" "not installed"
+    else
+      log_skip "poetry" "cache empty"
+    fi
+    return 0
+  fi
+  if ! has_working_cmd poetry; then
+    log_skip "poetry" "not installed"
+    return 0
+  fi
+  local caches
+  caches=$(poetry cache list 2>/dev/null | grep -v -i "No caches found" || true)
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "poetry" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+  local c
+  while IFS= read -r c; do
+    [[ -n "$c" ]] && run_cmd poetry cache clear "$c" --all -n || true
+  done <<< "$caches"
+  local after_kb freed_kb
+  after_kb=$(dir_kb "$HOME/Library/Caches/pypoetry")
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "poetry" "freed $(fmt_kb "$freed_kb")"
+}
+
+mod_composer() {
+  if ! has_working_cmd composer; then
+    log_skip "composer" "not installed"
+    return 0
+  fi
+  local before_kb
+  before_kb=$(dir_kb "$HOME/.composer/cache" "$HOME/Library/Caches/composer")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "composer" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "composer" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+  run_cmd composer clear-cache --no-interaction || true
+  local after_kb freed_kb
+  after_kb=$(dir_kb "$HOME/.composer/cache" "$HOME/Library/Caches/composer")
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  log_ok "composer" "freed $(fmt_kb "$freed_kb")"
+}
+
+mod_brew() {
+  if ! has_working_cmd brew; then
+    log_skip "brew" "not installed"
+    return 0
+  fi
+  local cache_dir
+  cache_dir=$(brew --cache 2>/dev/null || echo "$HOME/Library/Caches/Homebrew")
+  local before_kb
+  before_kb=$(dir_kb "$cache_dir")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "brew" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "brew" "would free ~$(fmt_kb "$before_kb") ($cache_dir)"
+    return 0
+  fi
+  if run_cmd brew cleanup --prune=all -s; then
+    local after_kb freed_kb
+    after_kb=$(dir_kb "$cache_dir")
+    freed_kb=$((before_kb - after_kb))
+    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+    record_kb "$freed_kb"
+    log_ok "brew" "freed $(fmt_kb "$freed_kb")"
+  else
+    log_warn "brew" "cleanup failed"
+  fi
+}
+
+mod_cargo() {
+  clean_paths "cargo" \
+    "$HOME/.cargo/registry/cache" \
+    "$HOME/.cargo/registry/src" \
+    "$HOME/.cargo/git/checkouts"
+}
+
+mod_go() {
+  if ! has_working_cmd go version; then
+    log_skip "go" "not installed"
+    return 0
+  fi
+  local cache_dir
+  cache_dir=$(go env GOCACHE 2>/dev/null || echo "$HOME/Library/Caches/go-build")
+  local before_kb
+  before_kb=$(dir_kb "$cache_dir")
+  if [[ "$before_kb" -eq 0 ]]; then
+    log_skip "go" "cache empty"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "go" "would free ~$(fmt_kb "$before_kb") ($cache_dir)"
+    return 0
+  fi
+  if run_cmd go clean -cache -testcache; then
+    local after_kb freed_kb
+    after_kb=$(dir_kb "$cache_dir")
+    freed_kb=$((before_kb - after_kb))
+    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+    record_kb "$freed_kb"
+    log_ok "go" "freed $(fmt_kb "$freed_kb")"
+  else
+    log_warn "go" "cleanup failed"
+  fi
+}
+
+mod_pod() {
+  local before_kb
+  before_kb=$(dir_kb "$HOME/Library/Caches/CocoaPods")
+  if [[ "$before_kb" -eq 0 ]]; then
+    if ! command -v pod >/dev/null 2>&1; then
+      log_skip "pod" "not installed"
+    else
+      log_skip "pod" "cache empty"
+    fi
+    return 0
+  fi
+  if ! has_working_cmd pod; then
+    log_skip "pod" "not installed"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    record_kb "$before_kb"
+    log_dry "pod" "would free ~$(fmt_kb "$before_kb")"
+    return 0
+  fi
+  if run_cmd pod cache clean --all; then
+    local after_kb freed_kb
+    after_kb=$(dir_kb "$HOME/Library/Caches/CocoaPods")
+    freed_kb=$((before_kb - after_kb))
+    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+    record_kb "$freed_kb"
+    log_ok "pod" "freed $(fmt_kb "$freed_kb")"
+  else
+    log_warn "pod" "cleanup failed"
+  fi
+}
+
+mod_playwright() {
+  clean_paths "playwright" \
+    "$HOME/Library/Caches/ms-playwright" \
+    "$HOME/Library/Caches/ms-playwright-mcp" \
+    "$HOME/.cache/ms-playwright" \
+    "$HOME/.cache/puppeteer"
+}
+
+mod_electron() {
+  clean_paths "electron" \
+    "$HOME/Library/Caches/electron" \
+    "$HOME/Library/Caches/electron-builder" \
+    "$HOME/Library/Caches/node-gyp"
+}
+
+mod_xcode() {
+  clean_dir_contents "xcode-caches" \
+    "$HOME/Library/Developer/Xcode/DerivedData" \
+    "$HOME/Library/Caches/com.apple.dt.Xcode/Downloads"
+
+  if command -v xcrun >/dev/null 2>&1 && xcrun simctl help >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log_dry "simulators" "would delete unavailable iOS simulators"
+    else
+      run_cmd xcrun simctl delete unavailable || true
+      log_ok "simulators" "pruned unavailable devices"
+    fi
+  fi
+}
+
+mod_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    log_skip "docker" "not installed"
+    return 0
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    log_skip "docker" "daemon not running"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ "$DO_DOCKER_VOLUMES" -eq 1 ]]; then
+      log_dry "docker" "would run: docker system prune -a --volumes -f"
+    else
+      log_dry "docker" "would run: docker system prune -a -f (volumes preserved)"
+    fi
+    return 0
+  fi
+
+  local args=(-a -f)
+  if [[ "$DO_DOCKER_VOLUMES" -eq 1 ]]; then
+    if confirm "Delete ALL unused Docker volumes (may erase local dev databases)?"; then
+      args+=(--volumes)
+    else
+      log_skip "docker-vol" "volume deletion cancelled; keeping volumes"
+    fi
+  fi
+
+  if run_cmd docker system prune "${args[@]}"; then
+    log_ok "docker" "pruned unused containers, images & build cache"
+  else
+    log_warn "docker" "prune failed"
+  fi
+}
+
+mod_system() {
+  clean_dir_contents "user-logs" \
+    "$HOME/Library/Logs/DiagnosticReports" \
+    "$HOME/Library/Logs/CrashReporter"
+
+  local asl_count
+  asl_count=$(find /private/var/log/asl -maxdepth 1 -name '*.asl' 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "${asl_count:-0}" -gt 0 ]]; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log_dry "asl-logs" "would remove ${asl_count} ASL log file(s) (requires sudo)"
+    else
+      if sudo rm -f /private/var/log/asl/*.asl 2>/dev/null; then
+        log_ok "asl-logs" "removed ${asl_count} file(s)"
+      else
+        log_warn "asl-logs" "sudo failed or cancelled"
+      fi
+    fi
+  else
+    log_skip "asl-logs" "no .asl logs present"
+  fi
+}
+
+clean_projects() {
+  local raw_dir="$1"
+  if [[ ! -d "$raw_dir" ]]; then
+    log_warn "projects" "directory not found: $raw_dir"
+    return 1
+  fi
+
+  local abs_dir abs_home
+  abs_dir=$(cd "$raw_dir" && pwd -P)
+  abs_home=$(cd "$HOME" && pwd -P)
+
+  # Safety guard: never run recursive project deletion on system or home roots
+  case "$abs_dir" in
+    "/"|"/Users"|"/System"|"/Applications"|"/Library"|"/opt"|"/usr"|"/var"|"/private"|"$abs_home"|"$abs_home/Library")
+      log_warn "projects" "refusing dangerous root path: $abs_dir (pass a specific projects folder)"
+      return 1
+      ;;
+  esac
+
+  local mtime_args=()
+  if [[ "$PROJECTS_DAYS" -gt 0 ]]; then
+    mtime_args=(-mtime "+$PROJECTS_DAYS")
+  fi
+
+  local found_file
+  found_file=$(mktemp)
+
+  # Standard build/dependency directories (pruned so we never descend into matches)
+  find "$abs_dir" \
+    \( -name ".git" -prune \) -o \
+    \( -type d \( \
+      -name "node_modules" -o \
+      -name ".next" -o \
+      -name ".turbo" -o \
+      -name ".nuxt" -o \
+      -name ".svelte-kit" -o \
+      -name ".parcel-cache" -o \
+      -name "__pycache__" -o \
+      -name ".pytest_cache" -o \
+      -name ".mypy_cache" -o \
+      -name ".ruff_cache" \
+    \) "${mtime_args[@]}" -prune -print \) >> "$found_file" 2>/dev/null || true
+
+  # Rust target directories verified by sibling Cargo.toml (injection-safe)
+  find "$abs_dir" \
+    \( -name ".git" -prune \) -o \
+    \( -type d -name "target" "${mtime_args[@]}" -prune -exec sh -c '
+      for d do
+        [ -f "$(dirname "$d")/Cargo.toml" ] && printf "%s\n" "$d"
+      done
+    ' _ {} + \) >> "$found_file" 2>/dev/null || true
+
+  local count=0 total_kb=0 line sz
+  while IFS= read -r line; do
+    [[ -n "$line" && -d "$line" ]] || continue
+    count=$((count + 1))
+    sz=$(dir_kb "$line")
+    total_kb=$((total_kb + sz))
+    if [[ "$DRY_RUN" -eq 1 || "$VERBOSE" -eq 1 ]]; then
+      printf '    %s%8s%s  %s\n' "${C_DIM}" "$(fmt_kb "$sz")" "${C_RESET}" "$line"
+    fi
+  done < "$found_file"
+
+  if [[ "$count" -eq 0 ]]; then
+    rm -f "$found_file"
+    log_skip "projects" "no matching artifacts in $abs_dir"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    rm -f "$found_file"
+    record_kb "$total_kb"
+    log_dry "projects" "would delete $count dir(s) (~$(fmt_kb "$total_kb")) in $abs_dir"
+    return 0
+  fi
+
+  if [[ "$PROJECTS_DAYS" -eq 0 && "$AUTO_YES" -eq 0 ]]; then
+    if ! confirm "Delete $count project artifact dir(s) (~$(fmt_kb "$total_kb")) under $abs_dir?"; then
+      rm -f "$found_file"
+      log_skip "projects" "cancelled by user"
+      return 0
+    fi
+  fi
+
+  while IFS= read -r line; do
+    [[ -n "$line" && -d "$line" ]] && rm -rf "$line" 2>/dev/null || true
+  done < "$found_file"
+  rm -f "$found_file"
+
+  record_kb "$total_kb"
+  log_ok "projects" "removed $count dir(s), freed ~$(fmt_kb "$total_kb")"
+}
+
+# ── Argument Parsing ──────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -v|--verbose)
+      VERBOSE=1
+      shift
+      ;;
+    -y|--yes)
+      AUTO_YES=1
+      shift
+      ;;
+    --deep)
+      DO_DEEP=1
+      shift
+      ;;
+    --docker)
+      DO_DOCKER=1
+      shift
+      ;;
+    --docker-volumes)
+      DO_DOCKER_VOLUMES=1
+      shift
+      ;;
+    --system)
+      DO_SYSTEM=1
+      shift
+      ;;
+    --all)
+      DO_DEEP=1
+      DO_DOCKER=1
+      DO_SYSTEM=1
+      shift
+      ;;
+    --only)
+      [[ $# -lt 2 ]] && { echo "Error: --only requires a comma-separated list" >&2; exit 1; }
+      ONLY_LIST="$2"
+      shift 2
+      ;;
+    --only=*)
+      ONLY_LIST="${1#*=}"
+      shift
+      ;;
+    --projects)
+      [[ $# -lt 2 ]] && { echo "Error: --projects requires a directory path" >&2; exit 1; }
+      PROJECTS_DIR="$2"
+      shift 2
+      ;;
+    --projects=*)
+      PROJECTS_DIR="${1#*=}"
+      shift
+      ;;
+    --days)
+      [[ $# -lt 2 ]] && { echo "Error: --days requires a number" >&2; exit 1; }
+      PROJECTS_DAYS="$2"
+      shift 2
+      ;;
+    --days=*)
+      PROJECTS_DAYS="${1#*=}"
+      shift
+      ;;
+    --list)
+      echo "Default modules: $DEFAULT_MODULES"
+      echo "Deep modules:    playwright electron xcode"
+      echo "Extra modules:   docker system"
+      exit 0
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1 (use --help for usage)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ! "$PROJECTS_DAYS" =~ ^[0-9]+$ ]]; then
+  echo "Error: --days must be a non-negative integer" >&2
+  exit 1
+fi
+
+if [[ "$DO_DOCKER_VOLUMES" -eq 1 && "$DO_DOCKER" -eq 0 && ",$ONLY_LIST," != *",docker,"* ]]; then
+  echo "Error: --docker-volumes must be combined with --docker" >&2
+  exit 1
+fi
+
+if [[ -n "$PROJECTS_DIR" ]]; then
+  if [[ ! -d "$PROJECTS_DIR" ]]; then
+    echo "Error: --projects directory not found: $PROJECTS_DIR" >&2
+    exit 1
+  fi
+  _abs_proj=$(cd "$PROJECTS_DIR" && pwd -P)
+  _abs_home=$(cd "$HOME" && pwd -P)
+  case "$_abs_proj" in
+    "/"|"/Users"|"/System"|"/Applications"|"/Library"|"/opt"|"/usr"|"/var"|"/private"|"$_abs_home"|"$_abs_home/Library")
+      echo "Error: refusing dangerous root path for --projects: $_abs_proj" >&2
+      echo "Pass a dedicated project folder (e.g. ~/Documents/projects)." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+# ── Build Execution Plan ──────────────────────────────────────────────────────
+MODULES_TO_RUN=()
+
+is_valid_module() {
+  local target="$1" m
+  for m in $ALL_MODULES; do
+    [[ "$m" == "$target" ]] && return 0
+  done
+  return 1
+}
+
+if [[ -n "$ONLY_LIST" ]]; then
+  IFS=',' read -r -a requested <<< "$ONLY_LIST"
+  for m in "${requested[@]}"; do
+    m="${m// /}"
+    [[ -z "$m" ]] && continue
+    if ! is_valid_module "$m"; then
+      echo "Error: unknown module '$m'. Run 'devpurge --list' to see valid modules." >&2
+      exit 1
+    fi
+    MODULES_TO_RUN+=("$m")
+  done
+elif [[ -n "$PROJECTS_DIR" && "$DO_DEEP" -eq 0 && "$DO_DOCKER" -eq 0 && "$DO_SYSTEM" -eq 0 ]]; then
+  # When only --projects is given, clean project artifacts only
+  :
+else
+  for m in $DEFAULT_MODULES; do
+    MODULES_TO_RUN+=("$m")
+  done
+  if [[ "$DO_DEEP" -eq 1 ]]; then
+    MODULES_TO_RUN+=(playwright electron xcode)
+  fi
+  if [[ "$DO_DOCKER" -eq 1 ]]; then
+    MODULES_TO_RUN+=(docker)
+  fi
+  if [[ "$DO_SYSTEM" -eq 1 ]]; then
+    MODULES_TO_RUN+=(system)
+  fi
+fi
+
+# ── Execute ───────────────────────────────────────────────────────────────────
+START_AVAIL_KB=$(avail_disk_kb)
+
+printf '\n%s🧹 devpurge%s' "${C_BOLD}" "${C_RESET}"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  printf ' %s(DRY RUN — nothing will be deleted)%s' "${C_YELLOW}" "${C_RESET}"
+fi
+printf '\n'
+
+if [[ "${#MODULES_TO_RUN[@]}" -gt 0 ]]; then
+  log_section "Caches & Toolchains"
+  for m in "${MODULES_TO_RUN[@]}"; do
+    "mod_${m}"
+  done
+fi
+
+if [[ -n "$PROJECTS_DIR" ]]; then
+  log_section "Project Artifacts"
+  clean_projects "$PROJECTS_DIR"
+fi
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+printf '\n%s──────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  printf '%sEstimated reclaimable space: %s%s\n' "${C_BOLD}${C_YELLOW}" "$(fmt_kb "$TOTAL_ESTIMATED_KB")" "${C_RESET}"
+  printf '%sRun without --dry-run to apply.%s\n\n' "${C_DIM}" "${C_RESET}"
+else
+  END_AVAIL_KB=$(avail_disk_kb)
+  DISK_DELTA_KB=$((END_AVAIL_KB - START_AVAIL_KB))
+  printf '%s✅ devpurge complete!%s  (cleaned: %d, skipped: %d, warnings: %d)\n' \
+    "${C_BOLD}${C_GREEN}" "${C_RESET}" "$CLEANED_COUNT" "$SKIPPED_COUNT" "$WARN_COUNT"
+  printf '   Freed (measured):  %s%s%s\n' "${C_BOLD}" "$(fmt_kb "$TOTAL_ESTIMATED_KB")" "${C_RESET}"
+  if [[ "$DISK_DELTA_KB" -gt 0 ]]; then
+    printf '   Disk free delta:   +%s\n' "$(fmt_kb "$DISK_DELTA_KB")"
+  fi
+  printf '\n'
+fi
