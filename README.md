@@ -1,23 +1,26 @@
 # 🧹 devpurge
 
-**Reclaim gigabytes of macOS dev junk in seconds — without breaking your projects.**
+**Reclaim gigabytes of macOS dev & AI junk in seconds — without breaking your projects.**
 
-Modern dev setups quietly hoard gigabytes across Bun, npm, uv, pnpm, Homebrew, Playwright, Xcode, and Docker. `devpurge` sweeps the safe, re-downloadable caches in one command, previews exactly how much space you'll get back, and keeps your active projects and local databases untouched unless you explicitly ask.
+Modern dev setups quietly hoard gigabytes across Bun, npm, uv, pnpm, Homebrew, Cursor, Claude, Playwright, Xcode, Docker, and forgotten git worktrees. `devpurge` is a **single-file, zero-dependency** macOS CLI that previews exactly what's eating your disk, sweeps safe re-downloadable caches in one command, and keeps your active code, sessions, and local databases untouched.
 
 ```text
-🧹 devpurge (DRY RUN — nothing will be deleted)
+🧹 devpurge v1.1.0 (DRY RUN — nothing will be deleted)
 
 Caches & Toolchains
-  • npm            would free ~1.53 GB (~/.npm)
-  • pnpm           would prune store + clear cache (~210.1 MB)
+  • ai-caches      would free ~400.9 MB
+  • ide-caches     would free ~937.1 MB
   • bun            would free ~2.53 GB (~/.bun/install/cache)
+  • npm            would free ~1.53 GB (~/.npm)
   • uv             would free ~1.37 GB (~/.cache/uv)
-  • brew           would free ~210.7 MB (~/Library/Caches/Homebrew)
   • playwright     would free ~1.32 GB
-  • electron       would free ~413.9 MB
+
+Review (report-only — never deleted by devpurge)
+  👀  1.26 GB  Codex CLI runtimes           ~/.cache/codex-runtimes
+  👀  2.24 GB  Downloads folder             ~/Downloads
 
 ──────────────────────────────────────────
-Estimated reclaimable space: 7.56 GB
+Estimated reclaimable space: 8.08 GB
 ```
 
 ## ⚡ Install
@@ -51,23 +54,31 @@ ln -s "$(pwd)/devpurge/devpurge" /usr/local/bin/devpurge
 ## 🚀 Quick Start
 
 ```bash
-# 👀 See how much space you can reclaim first (deletes nothing)
+# 👀 Preview reclaimable space + large items to review (deletes nothing)
 devpurge --dry-run
 
 # 🧹 Clean safe, re-downloadable dev caches
 devpurge
 
-# 🎯 Target only specific tools
-devpurge --only bun,uv,npm
+# 🤖 Include AI-era caches (Claude debug/MCP/VM, Cursor cache)
+devpurge --ai --dry-run
 
-# 🤿 Go deeper (Playwright browsers, Electron/node-gyp, Xcode DerivedData & old simulators)
-devpurge --deep
+# ♻️ Recoverable mode: move deleted files/dirs to ~/.Trash instead of rm -rf
+devpurge --trash --deep
 
-# 📁 Sweep stale build & dependency folders untouched for 30+ days
+# 🔎 Where did my disk go? (read-only top caches & review)
+devpurge --discover
+
+# 🌿 Clean up stale, merged, clean git worktrees left behind by agentic coding
+devpurge --worktrees ~/Projects --dry-run
+
+# 📁 Sweep stale project build & dependency folders untouched for 30+ days
 devpurge --projects ~/Projects --days 30 --dry-run
-devpurge --projects ~/Projects --days 30
 
-# 💥 Full sweep (safe caches + deep + Docker without volumes + crash logs)
+# 📊 Machine-readable JSON output (great for scripts, Raycast, or agents)
+devpurge --dry-run --json
+
+# 💥 Full sweep (safe caches + AI + IDE + deep + Docker without volumes + crash logs)
 devpurge --all
 ```
 
@@ -75,25 +86,36 @@ devpurge --all
 
 | Mode | Included Targets |
 | :--- | :--- |
-| **Default (safe caches)** | `npm`, `yarn`, `pnpm`, `bun`, `uv`, `pip`, `poetry`, `composer`, `brew`, `cargo`, `go`, `pod` |
-| **`--deep`** | `playwright` (Chromium/WebKit/Puppeteer caches), `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable iOS simulators) |
+| **Default (safe caches)** | `npm`, `yarn`, `pnpm`, `bun`, `uv`, `pip`, `poetry`, `composer`, `brew`, `cargo`, `go`, `pod`, `deno`, `swiftpm`, `gradle` |
+| **`--ai`** | `ai` — Claude debug logs & MCP cache, Claude Desktop VM bundles, Cursor `Cache` / `CachedData` *(never touches logins, sessions, or transcripts)* |
+| **`--deep`** | Everything in `--ai` + `ide` (VS Code `CachedData`/`VSIXs`/`ShipIt`, JetBrains, `typescript`, `next-swc`), `playwright`, `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable simulators) |
 | **`--docker`** | Stopped containers, unused images, and build cache *(volumes stay safe unless `--docker-volumes` is passed)* |
 | **`--system`** | User crash & diagnostic reports *(and ASL logs via `sudo` only if present)* |
-| **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and Rust `target` *(verified via sibling `Cargo.toml`)* |
+| **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and Rust `target` *(verified via sibling `Cargo.toml`; respects `.devpurge-keep`)* |
+| **`--worktrees <dir>`** | Secondary git worktrees that are **both clean and merged** *(dirty or unmerged worktrees are always kept)* |
+| **Review (report-only)** | Automatically surfaces large items `devpurge` **never deletes**: Ollama/Hugging Face/LM Studio/Whisper models, Codex runtimes, Docker/OrbStack/Colima VMs, Android AVDs, Xcode Archives, `~/Downloads` |
 
 ## 🛠️ Options
 
 | Flag | What it does |
 | :--- | :--- |
-| `-n`, `--dry-run` | Preview reclaimable space without deleting anything |
-| `--only <list>` | Run only selected comma-separated modules (e.g. `bun,uv,brew`) |
-| `--projects <dir>` | Clean project artifacts inside `<dir>` *(refuses `/` and `$HOME`)* |
-| `--days <N>` | With `--projects`, only remove folders untouched for `N` days |
-| `--deep` | Include Playwright, Electron/node-gyp, and Xcode/simulator caches |
+| `-n`, `--dry-run` | Preview reclaimable space + review section without deleting anything |
+| `--trash` | Move deleted files/dirs to `~/.Trash` instead of `rm -rf` |
+| `--only <list>` | Run only selected comma-separated modules (e.g. `bun,uv,ai`) |
+| `--ai` | Include AI-era caches (`Claude`, `Cursor`) |
+| `--deep` | Include `--ai`, IDE, Playwright, Electron/node-gyp, and Xcode/simulator caches |
 | `--docker` | Prune unused Docker containers, images, and build cache |
 | `--docker-volumes` | Also prune unused Docker volumes *(requires `--docker` + confirmation)* |
 | `--system` | Clean crash and diagnostic logs |
 | `--all` | Run defaults + `--deep` + `--docker` + `--system` |
+| `--projects <dir>` | Clean project artifacts inside `<dir>` *(refuses `/` and `$HOME`)* |
+| `--days <N>` | With `--projects`, only remove folders untouched for `N` days |
+| `--worktrees <dir>` | Remove clean, merged secondary git worktrees under `<dir>` |
+| `--exclude <path>` | Exclude a path and its subtree *(repeatable)* |
+| `--discover` | Read-only scan of largest folders under `~/Library/Caches` and `~/.cache` |
+| `--review` | Always show the report-only Review section |
+| `--json` | Emit machine-readable JSON output |
+| `--no-color` | Disable ANSI colors |
 | `--list` | List all available modules |
 | `-y`, `--yes` | Skip confirmation prompts |
 | `-v`, `--verbose` | Show raw output from underlying tools |
@@ -102,8 +124,8 @@ devpurge --all
 
 ## 🛡️ Built to Be Safe
 
-* **👀 Preview before you purge:** `--dry-run` calculates exact sizes before touching disk.
-* **🚧 Guardrails on `--projects`:** Refuses `/` and `$HOME` (plus system roots) and prompts before deleting recent artifacts.
-* **🗄️ Local DBs stay intact:** `--docker` never wipes volumes unless you explicitly pass `--docker-volumes` and confirm.
-* **🧠 Shim-aware:** Detects whether each CLI actually works (handles Volta/asdf shims cleanly) and skips uninstalled tools without noise.
-* **🪶 Zero dependencies:** Pure Bash 3.2+ — works out of the box with macOS's built-in `/bin/bash`.
+* **👀 Preview before you purge:** `--dry-run` calculates exact sizes before touching disk and surfaces non-deleted heavyweights in a **Review** section.
+* **♻️ Recoverable when you want it:** Pass `--trash` to move deleted files/folders to `~/.Trash` instead of permanent removal.
+* **🚧 Guardrails everywhere:** `--projects` and `--worktrees` refuse `/` and `$HOME`, respect `--exclude` and `.devpurge-keep` markers, and never touch dirty or unmerged worktrees.
+* **🔒 Sessions & local DBs stay intact:** Never deletes Claude/Codex/Gemini session histories, MCP browser profiles, or Docker volumes (unless `--docker-volumes` is explicitly confirmed).
+* **🧠 Shim-aware & zero dependencies:** Detects broken Volta/asdf shims cleanly and runs on macOS's built-in `/bin/bash` (Bash 3.2+) with no Python, Node, or runtime required.
