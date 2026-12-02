@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -41,6 +41,9 @@ DO_DOCKER_VOLUMES=0
 DO_SYSTEM=0
 DO_DISCOVER=0
 DO_REVIEW=0
+SUBCMD=""
+KILL_FORCE=0
+KILL_PORTS=()
 PROJECTS_DIR=""
 PROJECTS_DAYS=0
 WORKTREES_DIR=""
@@ -64,12 +67,20 @@ devpurge — Safe macOS developer cache & artifact cleanup
 
 Usage:
   devpurge [options]
+  devpurge ports [--json]
+  devpurge kill [-f|--force] [-n|--dry-run] <port...>
 
 Default (no flags):
   Cleans safe, re-downloadable caches only:
     npm, yarn, pnpm, bun, uv, pip, poetry, composer, brew, cargo, go, pod,
     deno, swiftpm, gradle
   Never deletes project folders, git worktrees, or Docker volumes unless asked.
+
+Subcommands:
+  ports                     List all active TCP LISTEN ports (port, PID, process)
+  kill <port...>            Stop process(es) listening on port(s) (SIGTERM -> SIGKILL)
+    -f, --force             Send SIGKILL immediately without waiting for SIGTERM
+    -n, --dry-run           Show which process(es) would be stopped without killing
 
 Options:
   -n, --dry-run             Preview what would be cleaned and estimated sizes
@@ -102,6 +113,8 @@ Examples:
   devpurge --trash --projects ~/Projects --days 30
   devpurge --worktrees ~/Projects --dry-run
   devpurge --discover
+  devpurge ports
+  devpurge kill 3000 5173
   devpurge --dry-run --json
 EOF
 }
@@ -1164,6 +1177,128 @@ run_discover() {
   show_review
 }
 
+# ── Port Management Subcommands (ports / kill) ────────────────────────────────
+run_ports() {
+  if ! command -v lsof >/dev/null 2>&1; then
+    echo "Error: lsof is required for 'devpurge ports'" >&2
+    exit 1
+  fi
+
+  local rows
+  rows=$(lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk '
+    NR > 1 {
+      cmd = $1
+      pid = $2
+      addr = $(NF-1)
+      n = split(addr, parts, ":")
+      port = parts[n]
+      key = port ":" pid
+      if (port ~ /^[0-9]+$/ && !seen[key]++) {
+        printf "%d\t%s\t%s\n", port, pid, cmd
+      }
+    }
+  ' | sort -n -k1,1 -k2,2)
+
+  if [[ "$JSON_OUTPUT" -eq 1 ]]; then
+    local out="" port pid cmd first=1
+    while IFS=$'\t' read -r port pid cmd; do
+      [[ -n "$port" ]] || continue
+      [[ "$first" -eq 0 ]] && out+=","
+      first=0
+      out+="{\"port\":${port},\"pid\":${pid},\"process\":\"$(json_escape "$cmd")\"}"
+    done <<< "$rows"
+    printf '{"version":"%s","ports":[%s]}\n' "$VERSION" "$out"
+    return 0
+  fi
+
+  printf '\n%s🔌 Listening TCP ports%s\n\n' "${C_BOLD}" "${C_RESET}"
+  if [[ -z "$rows" ]]; then
+    printf '  %sNo listening TCP ports found.%s\n\n' "${C_DIM}" "${C_RESET}"
+    return 0
+  fi
+
+  printf '  %s%-8s %-9s %s%s\n' "${C_BOLD}${C_CYAN}" "PORT" "PID" "PROCESS" "${C_RESET}"
+  printf '  %s%-8s %-9s %s%s\n' "${C_DIM}" "------" "-------" "--------------------" "${C_RESET}"
+  local port pid cmd
+  while IFS=$'\t' read -r port pid cmd; do
+    [[ -n "$port" ]] || continue
+    printf '  %s%-8s%s %-9s %s\n' "${C_YELLOW}" "$port" "${C_RESET}" "$pid" "$cmd"
+  done <<< "$rows"
+  printf '\n'
+}
+
+run_kill() {
+  if ! command -v lsof >/dev/null 2>&1; then
+    echo "Error: lsof is required for 'devpurge kill'" >&2
+    exit 1
+  fi
+
+  if [[ "${#KILL_PORTS[@]}" -eq 0 ]]; then
+    echo "Usage: devpurge kill [-f|--force] [-n|--dry-run] <port...>" >&2
+    exit 1
+  fi
+
+  local port
+  for port in "${KILL_PORTS[@]}"; do
+    if [[ ! "$port" =~ ^[0-9]+$ ]] || [[ "$port" -lt 1 || "$port" -gt 65535 ]]; then
+      echo "Error: invalid port '$port' (must be 1-65535)" >&2
+      exit 1
+    fi
+  done
+
+  if [[ "$JSON_OUTPUT" -eq 0 ]]; then
+    printf '\n%s⚡ devpurge kill%s' "${C_BOLD}" "${C_RESET}"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf ' %s(DRY RUN — no process will be stopped)%s' "${C_YELLOW}" "${C_RESET}"
+    elif [[ "$KILL_FORCE" -eq 1 ]]; then
+      printf ' %s(FORCE — SIGKILL)%s' "${C_RED}" "${C_RESET}"
+    fi
+    printf '\n\n'
+  fi
+
+  local pids pid_csv proc_summary remaining
+  for port in "${KILL_PORTS[@]}"; do
+    pids=$(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u || true)
+    if [[ -z "$pids" ]]; then
+      log_skip "port $port" "no listening process"
+      continue
+    fi
+
+    pid_csv="${pids//$'\n'/,}"
+    proc_summary=$(ps -p "$pid_csv" -o pid=,comm= 2>/dev/null | awk '{pid=$1; $1=""; sub(/^ +/, ""); sub(".*/", ""); printf "%s%s (%s)", (NR>1?", ":""), $0, pid}')
+    [[ -z "$proc_summary" ]] && proc_summary="PID $pid_csv"
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      log_dry "port $port" "would stop: $proc_summary" 0
+      continue
+    fi
+
+    if [[ "$KILL_FORCE" -eq 1 ]]; then
+      echo "$pids" | xargs kill -9 2>/dev/null || true
+    else
+      echo "$pids" | xargs kill 2>/dev/null || true
+      sleep 0.3
+      remaining=$(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u || true)
+      if [[ -n "$remaining" ]]; then
+        echo "$remaining" | xargs kill -9 2>/dev/null || true
+      fi
+    fi
+
+    remaining=$(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u || true)
+    if [[ -z "$remaining" ]]; then
+      log_ok "port $port" "stopped ($proc_summary)" 0
+    else
+      log_warn "port $port" "still listening (may require sudo)"
+    fi
+  done
+
+  if [[ "$JSON_OUTPUT" -eq 1 ]]; then
+    emit_json
+  else
+    printf '\n'
+  fi
+}
+
 emit_json() {
   local est_bytes=$((TOTAL_ESTIMATED_KB * 1024))
   local items_str="" reviews_str="" i
@@ -1190,6 +1325,16 @@ emit_json() {
 # ── Argument Parsing ──────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    ports|kill)
+      if [[ -z "$SUBCMD" ]]; then
+        SUBCMD="$1"
+        shift
+      else
+        echo "Unknown option: $1 (use --help for usage)" >&2
+        exit 1
+      fi
+      ;;
+    -f|--force)         KILL_FORCE=1; shift ;;
     -n|--dry-run)       DRY_RUN=1; shift ;;
     -v|--verbose)       VERBOSE=1; shift ;;
     -y|--yes)           AUTO_YES=1; shift ;;
@@ -1248,12 +1393,27 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0 ;;
     *)
-      echo "Unknown option: $1 (use --help for usage)" >&2
-      exit 1 ;;
+      if [[ "$SUBCMD" == "kill" ]]; then
+        KILL_PORTS+=("$1")
+        shift
+      else
+        echo "Unknown option: $1 (use --help for usage)" >&2
+        exit 1
+      fi
+      ;;
   esac
 done
 
 init_colors
+
+# Dispatch subcommands
+if [[ "$SUBCMD" == "ports" ]]; then
+  run_ports
+  exit 0
+elif [[ "$SUBCMD" == "kill" ]]; then
+  run_kill
+  exit 0
+fi
 
 if [[ ! "$PROJECTS_DAYS" =~ ^[0-9]+$ ]]; then
   echo "Error: --days must be a non-negative integer" >&2

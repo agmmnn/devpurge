@@ -78,6 +78,12 @@ devpurge --projects ~/Projects --days 30 --dry-run
 # 📊 Machine-readable JSON output (great for scripts, Raycast, or agents)
 devpurge --dry-run --json
 
+# 🔌 See which dev servers are currently occupying TCP ports
+devpurge ports
+
+# ⚡ Kill stray dev server(s) on specific port(s) (SIGTERM → SIGKILL, never kills browsers)
+devpurge kill 3000 5173
+
 # 💥 Full sweep (safe caches + AI + IDE + deep + Docker without volumes + crash logs)
 devpurge --all
 ```
@@ -95,10 +101,12 @@ devpurge --all
 | **`--worktrees <dir>`** | Secondary git worktrees that are **both clean and merged** *(dirty or unmerged worktrees are always kept)* |
 | **Review (report-only)** | Automatically surfaces large items `devpurge` **never deletes**: Ollama/Hugging Face/LM Studio/Whisper models, Codex runtimes, Docker/OrbStack/Colima VMs, Android AVDs, Xcode Archives, `~/Downloads` |
 
-## 🛠️ Options
+## 🛠️ Subcommands & Options
 
-| Flag | What it does |
+| Command / Flag | What it does |
 | :--- | :--- |
+| `devpurge ports` | List all active TCP `LISTEN` ports (`PORT`, `PID`, `PROCESS`; supports `--json`) |
+| `devpurge kill <port...>` | Stop process(es) listening on port(s) (`SIGTERM` → `SIGKILL`; supports `-f`/`--force`, `--dry-run`, `--json`) |
 | `-n`, `--dry-run` | Preview reclaimable space + review section without deleting anything |
 | `--trash` | Move deleted files/dirs to `~/.Trash` instead of `rm -rf` |
 | `--only <list>` | Run only selected comma-separated modules (e.g. `bun,uv,ai`) |
