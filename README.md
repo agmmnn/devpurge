@@ -4,31 +4,13 @@
 
 Modern dev setups quietly hoard gigabytes across Bun, npm, uv, pnpm, Homebrew, Cursor, Claude, Playwright, Xcode, Docker, and forgotten git worktrees. `devpurge` is a **single-file, zero-dependency** macOS CLI that previews exactly what's eating your disk, sweeps safe re-downloadable caches in one command, and keeps your active code, sessions, and local databases untouched.
 
-```text
-devpurge v1.3.0   DRY RUN  (nothing will be deleted)
+**`devpurge --dry-run --all`**
 
-Caches & Toolchains
-  MODULE              SIZE   IMPACT      TARGET
-  ------------   ---------   ----------  ----------------------------
-  • bun            2.53 GB   ██████████  ~/.bun/install/cache
-  • npm            1.53 GB   ██████░░░░  ~/.npm
-  • uv             1.37 GB   █████░░░░░  ~/.cache/uv
-  • playwright     1.32 GB   █████░░░░░  ~/Library/Caches/ms-playwright*
-  • ide-caches    937.1 MB   ████░░░░░░  VS Code, JetBrains, typescript, next-swc
-  • electron      413.9 MB   ██░░░░░░░░  electron, electron-builder, node-gyp
-  • ai-caches     400.9 MB   ██░░░░░░░░  Claude debug/MCP/VM, Cursor cache
-  • pnpm          210.1 MB   █░░░░░░░░░  cache + prune store (661.0 MB store)
+![devpurge --dry-run --all](https://i.imgur.com/YCj1CUc.png)
 
-  + 12 skipped (empty or not installed — use -v to list)
+**`devpurge --projects`**
 
-Review (report-only — never deleted)
-    2.24 GB  Downloads folder           ~/Downloads
-    1.26 GB  Codex CLI runtimes         ~/.cache/codex-runtimes
-
-────────────────────────────────────────────────────────────────
-  Reclaimable   8.74 GB   (disk free: 19.18 GB -> ~27.92 GB)
-  Apply         devpurge --all   (or add --trash / -i)
-```
+![devpurge --projects](https://i.imgur.com/jJTrpwd.png)
 
 ## ⚡ Install
 
