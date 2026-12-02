@@ -5,22 +5,29 @@
 Modern dev setups quietly hoard gigabytes across Bun, npm, uv, pnpm, Homebrew, Cursor, Claude, Playwright, Xcode, Docker, and forgotten git worktrees. `devpurge` is a **single-file, zero-dependency** macOS CLI that previews exactly what's eating your disk, sweeps safe re-downloadable caches in one command, and keeps your active code, sessions, and local databases untouched.
 
 ```text
-🧹 devpurge v1.1.0 (DRY RUN — nothing will be deleted)
+devpurge v1.3.0   DRY RUN  (nothing will be deleted)
 
 Caches & Toolchains
-  • ai-caches      would free ~400.9 MB
-  • ide-caches     would free ~937.1 MB
-  • bun            would free ~2.53 GB (~/.bun/install/cache)
-  • npm            would free ~1.53 GB (~/.npm)
-  • uv             would free ~1.37 GB (~/.cache/uv)
-  • playwright     would free ~1.32 GB
+  MODULE              SIZE   IMPACT      TARGET
+  ------------   ---------   ----------  ----------------------------
+  • bun            2.53 GB   ██████████  ~/.bun/install/cache
+  • npm            1.53 GB   ██████░░░░  ~/.npm
+  • uv             1.37 GB   █████░░░░░  ~/.cache/uv
+  • playwright     1.32 GB   █████░░░░░  ~/Library/Caches/ms-playwright*
+  • ide-caches    937.1 MB   ████░░░░░░  VS Code, JetBrains, typescript, next-swc
+  • electron      413.9 MB   ██░░░░░░░░  electron, electron-builder, node-gyp
+  • ai-caches     400.9 MB   ██░░░░░░░░  Claude debug/MCP/VM, Cursor cache
+  • pnpm          210.1 MB   █░░░░░░░░░  cache + prune store (661.0 MB store)
 
-Review (report-only — never deleted by devpurge)
-  👀  1.26 GB  Codex CLI runtimes           ~/.cache/codex-runtimes
-  👀  2.24 GB  Downloads folder             ~/Downloads
+  + 12 skipped (empty or not installed — use -v to list)
 
-──────────────────────────────────────────
-Estimated reclaimable space: 8.08 GB
+Review (report-only — never deleted)
+    2.24 GB  Downloads folder           ~/Downloads
+    1.26 GB  Codex CLI runtimes         ~/.cache/codex-runtimes
+
+────────────────────────────────────────────────────────────────
+  Reclaimable   8.74 GB   (disk free: 19.18 GB -> ~27.92 GB)
+  Apply         devpurge --all   (or add --trash / -i)
 ```
 
 ## ⚡ Install
@@ -59,6 +66,10 @@ devpurge --dry-run
 
 # 🧹 Clean safe, re-downloadable dev caches
 devpurge
+
+# 🎯 Interactively pick which caches or project folders to delete (uses fzf if installed)
+devpurge --all -i
+devpurge --projects ~/Projects -i
 
 # 🤖 Include AI-era caches (Claude debug/MCP/VM, Cursor cache)
 devpurge --ai --dry-run
@@ -108,6 +119,7 @@ devpurge --all
 | `devpurge ports` | List all active TCP `LISTEN` ports (`PORT`, `PID`, `PROCESS`; supports `--json`) |
 | `devpurge kill <port...>` | Stop process(es) listening on port(s) (`SIGTERM` → `SIGKILL`; supports `-f`/`--force`, `--dry-run`, `--json`) |
 | `-n`, `--dry-run` | Preview reclaimable space + review section without deleting anything |
+| `-i`, `--interactive` | Interactively select which caches or project dirs to clean (`fzf` multi-select or numbered prompt) |
 | `--trash` | Move deleted files/dirs to `~/.Trash` instead of `rm -rf` |
 | `--only <list>` | Run only selected comma-separated modules (e.g. `bun,uv,ai`) |
 | `--ai` | Include AI-era caches (`Claude`, `Cursor`) |
