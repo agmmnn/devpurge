@@ -77,6 +77,11 @@ devpurge ports
 # ⚡ Kill stray dev server(s) on specific port(s) (SIGTERM → SIGKILL, never kills browsers)
 devpurge kill 3000 5173
 
+# 🔥 Instant CPU, RAM & swap snapshot to spot runaway processes (add --dev, -w live, or -i to kill)
+devpurge top
+devpurge top --dev -i
+devpurge top --watch
+
 # 💥 Full sweep (safe caches + AI + IDE + deep + Docker without volumes + crash logs)
 devpurge --all
 ```
@@ -98,6 +103,7 @@ devpurge --all
 
 | Command / Flag | What it does |
 | :--- | :--- |
+| `devpurge top` | Instant CPU, memory, swap vitals + Top CPU & RAM hogs (`--dev`, `-l <N>`, `--sort cpu\|mem`, `-w`/`--watch`, `-i`, `--json`) |
 | `devpurge ports` | List all active TCP `LISTEN` ports (`PORT`, `PID`, `PROCESS`; supports `--json`) |
 | `devpurge kill <port...>` | Stop process(es) listening on port(s) (`SIGTERM` → `SIGKILL`; supports `-f`/`--force`, `--dry-run`, `--json`) |
 | `-n`, `--dry-run` | Preview reclaimable space + review section without deleting anything |

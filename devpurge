@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -81,6 +81,11 @@ DO_REVIEW=0
 SUBCMD=""
 KILL_FORCE=0
 KILL_PORTS=()
+TOP_DEV=0
+TOP_LIMIT=8
+TOP_SORT=""
+TOP_WATCH=0
+TOP_INTERVAL=2
 PROJECTS_DIR=""
 PROJECTS_DAYS=0
 WORKTREES_DIR=""
@@ -110,6 +115,7 @@ devpurge — Safe macOS developer cache, artifact & port cleanup
 
 Usage:
   devpurge [options]
+  devpurge top [--dev] [--limit N] [--sort cpu|mem] [-w|--watch] [-i] [--json]
   devpurge ports [--json]
   devpurge kill [-f|--force] [-n|--dry-run] <port...>
 
@@ -120,6 +126,13 @@ Default (no flags):
   Never deletes project folders, git worktrees, or Docker volumes unless asked.
 
 Subcommands:
+  top                       Snapshot of system CPU/RAM/swap vitals & top resource hogs
+    --dev                   Filter to developer, runtime, IDE, container & AI processes
+    -l, --limit <N>         Processes per table (default: 8)
+    --sort <cpu|mem>        Show a single table sorted by cpu or mem
+    -w, --watch             Refresh live every 2s (Ctrl+C to exit)
+    -i, --interactive       Select runaway process(es) to stop (SIGTERM -> SIGKILL)
+    -f, --force             With -i, send SIGKILL immediately
   ports                     List all active TCP LISTEN ports (port, PID, process)
   kill <port...>            Stop process(es) listening on port(s) (SIGTERM -> SIGKILL)
     -f, --force             Send SIGKILL immediately without waiting for SIGTERM
@@ -158,6 +171,9 @@ Examples:
   devpurge --projects ~/Documents/Github --dry-run
   devpurge --projects ~/Documents/Github -i
   devpurge --worktrees ~/Projects --dry-run
+  devpurge top
+  devpurge top --dev -i
+  devpurge top --watch
   devpurge ports
   devpurge kill 3000 5173
 EOF
@@ -1555,6 +1571,353 @@ run_discover() {
   show_review
 }
 
+# ── System Resource Monitor Subcommand (devpurge top) ─────────────────────────
+DEV_PROC_REGEX='node|bun|deno|npm|pnpm|yarn|tsx|vite|next-server|nuxt|webpack|esbuild|turbo|tsserver|eslint|prettier|python|uvicorn|gunicorn|pytest|ruff|mypy|cargo|rustc|rust-analyzer|gopls|golang|java|gradle|mvn|kotlin|ruby|rails|bundle|php|composer|swift|sourcekit|xcodebuild|clangd|lldb|docker|orbstack|colima|lima|qemu|postgres|redis|mysql|mongod|claude|codex|cursor|antigravity|windsurf|code helper|vscode|jetbrains|idea|webstorm|pycharm|electron|playwright|ollama|llama|frida|language_server'
+
+pct_color() {
+  local pct="${1:-0}"
+  local hi="${2:-80}"
+  local mid="${3:-50}"
+  local int_pct="${pct%%.*}"
+  [[ -z "$int_pct" ]] && int_pct=0
+  if [[ "$int_pct" -ge "$hi" ]]; then
+    printf '%s' "${C_BOLD}${C_RED}"
+  elif [[ "$int_pct" -ge "$mid" ]]; then
+    printf '%s' "${C_BOLD}${C_YELLOW}"
+  else
+    printf '%s' "${C_GREEN}"
+  fi
+}
+
+collect_top_procs() {
+  local mode="$1" # cpu | mem
+  local limit="$2"
+  local ps_flag="-Arcwwwxo"
+  [[ "$mode" == "mem" ]] && ps_flag="-Amcwwwxo"
+
+  local raw
+  raw=$(ps "$ps_flag" pid=,pcpu=,rss=,comm= 2>/dev/null | awk -v self="$$" '
+    {
+      pid = $1
+      cpu = $2
+      rss = $3
+      $1 = ""; $2 = ""; $3 = ""
+      sub(/^ +/, "")
+      comm = $0
+      if (pid == self || comm == "ps" || comm == "awk") next
+      printf "%s\t%s\t%s\t%s\n", pid, cpu, rss, comm
+    }
+  ')
+
+  if [[ "$TOP_DEV" -eq 1 ]]; then
+    # Match against both short comm and full command line args
+    local args_file
+    args_file=$(mktemp)
+    ps -A -o pid= -o args= 2>/dev/null | awk '{pid=$1; $1=""; sub(/^ +/, ""); printf "%s\t%s\n", pid, $0}' > "$args_file"
+    awk -F'\t' -v re="$DEV_PROC_REGEX" '
+      NR == FNR { args[$1] = tolower($2); next }
+      {
+        c = tolower($4)
+        a = args[$1]
+        if (c ~ re || a ~ re) print $0
+      }
+    ' "$args_file" <(printf '%s\n' "$raw") | head -n "$limit"
+    rm -f "$args_file"
+  else
+    printf '%s\n' "$raw" | head -n "$limit"
+  fi
+}
+
+render_top_table() {
+  local title="$1"
+  local mode="$2" # cpu | mem
+  local rows="$3"
+
+  log_section "$title"
+  if [[ -z "$rows" ]]; then
+    printf '  %sNo matching processes.%s\n' "${C_DIM}" "${C_RESET}"
+    return 0
+  fi
+
+  local max_val
+  if [[ "$mode" == "cpu" ]]; then
+    max_val=$(printf '%s\n' "$rows" | head -n 1 | awk -F'\t' '{v=int($2+0.5); print (v>0?v:1)}')
+    printf '  %s%-7s %7s  %9s   %-10s  %s%s\n' \
+      "${C_DIM}" "PID" "CPU" "RAM" "IMPACT" "PROCESS" "${C_RESET}"
+    printf '  %s%-7s %7s  %9s   %-10s  %s%s\n' \
+      "${C_DIM}" "-------" "-------" "---------" "----------" "----------------------------------" "${C_RESET}"
+  else
+    max_val=$(printf '%s\n' "$rows" | head -n 1 | awk -F'\t' '{print ($3+0>0?$3+0:1)}')
+    printf '  %s%-7s %9s  %7s   %-10s  %s%s\n' \
+      "${C_DIM}" "PID" "RAM" "CPU" "IMPACT" "PROCESS" "${C_RESET}"
+    printf '  %s%-7s %9s  %7s   %-10s  %s%s\n' \
+      "${C_DIM}" "-------" "---------" "-------" "----------" "----------------------------------" "${C_RESET}"
+  fi
+
+  local pid cpu rss comm ram_str cpu_int bar c_cpu c_ram bar_c
+  while IFS=$'\t' read -r pid cpu rss comm; do
+    [[ -n "$pid" ]] || continue
+    ram_str=$(fmt_kb "$rss")
+    cpu_int=$(awk -v c="$cpu" 'BEGIN {printf "%d", int(c+0.5)}')
+    c_cpu=$(pct_color "$cpu_int" 80 30)
+    c_ram=$(size_color "$rss")
+
+    if [[ "$mode" == "cpu" ]]; then
+      bar=$(render_bar "$cpu_int" "$max_val")
+      bar_c="$c_cpu"
+      printf '  %s%-7s%s %s%6.1f%%%s  %s%9s%s   %s%s%s  %s\n' \
+        "${C_DIM}" "$pid" "${C_RESET}" \
+        "$c_cpu" "$cpu" "${C_RESET}" \
+        "$c_ram" "$ram_str" "${C_RESET}" \
+        "$bar_c" "$bar" "${C_RESET}" \
+        "$comm"
+    else
+      bar=$(render_bar "$rss" "$max_val")
+      bar_c="$c_ram"
+      printf '  %s%-7s%s %s%9s%s  %s%6.1f%%%s   %s%s%s  %s\n' \
+        "${C_DIM}" "$pid" "${C_RESET}" \
+        "$c_ram" "$ram_str" "${C_RESET}" \
+        "$c_cpu" "$cpu" "${C_RESET}" \
+        "$bar_c" "$bar" "${C_RESET}" \
+        "$comm"
+    fi
+  done <<< "$rows"
+}
+
+render_top_snapshot() {
+  # Gather system vitals cleanly
+  local ncpu mem_bytes mem_total_kb swap_line load_raw top_hdr mp_free
+  ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
+  mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+  mem_total_kb=$((mem_bytes / 1024))
+  swap_line=$(sysctl -n vm.swapusage 2>/dev/null || echo "")
+  load_raw=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')
+  top_hdr=$(top -l 1 -n 0 2>/dev/null || true)
+  mp_free=$(memory_pressure 2>/dev/null | awk '/System-wide memory free percentage:/ {gsub(/%/, "", $NF); print $NF}')
+  [[ -z "$mp_free" ]] && mp_free=0
+
+  local cpu_user cpu_sys cpu_used cpu_used_int
+  cpu_user=$(printf '%s\n' "$top_hdr" | awk '/^CPU usage:/ {gsub(/%/, "", $3); print $3+0}')
+  cpu_sys=$(printf '%s\n' "$top_hdr" | awk '/^CPU usage:/ {gsub(/%/, "", $5); print $5+0}')
+  [[ -z "$cpu_user" ]] && cpu_user=0
+  [[ -z "$cpu_sys" ]] && cpu_sys=0
+  cpu_used=$(awk -v u="$cpu_user" -v s="$cpu_sys" 'BEGIN {printf "%.1f", u + s}')
+  cpu_used_int=$(awk -v t="$cpu_used" 'BEGIN {printf "%d", int(t + 0.5)}')
+
+  local mem_used_kb comp_kb
+  mem_used_kb=$(printf '%s\n' "$top_hdr" | awk '
+    /^PhysMem:/ {
+      val=$2
+      if (val ~ /G$/) { sub(/G$/, "", val); printf "%d", val * 1048576 }
+      else if (val ~ /M$/) { sub(/M$/, "", val); printf "%d", val * 1024 }
+      else { printf "%d", val + 0 }
+    }
+  ')
+  comp_kb=$(printf '%s\n' "$top_hdr" | awk '
+    /^PhysMem:/ {
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /compressor/) {
+          val=$(i-1)
+          gsub(/[(),]/, "", val)
+          if (val ~ /G$/) { sub(/G$/, "", val); printf "%d", val * 1048576 }
+          else if (val ~ /M$/) { sub(/M$/, "", val); printf "%d", val * 1024 }
+          else { printf "%d", val + 0 }
+        }
+      }
+    }
+  ')
+  [[ -z "$mem_used_kb" ]] && mem_used_kb=0
+  [[ -z "$comp_kb" ]] && comp_kb=0
+
+  local swap_total_kb swap_used_kb
+  swap_total_kb=$(printf '%s' "$swap_line" | awk '{for(i=1;i<=NF;i++) if($i=="total"){v=$(i+2); sub(/M$/,"",v); printf "%d", v*1024}}')
+  swap_used_kb=$(printf '%s' "$swap_line" | awk '{for(i=1;i<=NF;i++) if($i=="used"){v=$(i+2); sub(/M$/,"",v); printf "%d", v*1024}}')
+  [[ -z "$swap_total_kb" ]] && swap_total_kb=0
+  [[ -z "$swap_used_kb" ]] && swap_used_kb=0
+
+  local cpu_rows="" mem_rows=""
+  if [[ -z "$TOP_SORT" || "$TOP_SORT" == "cpu" ]]; then
+    cpu_rows=$(collect_top_procs cpu "$TOP_LIMIT")
+  fi
+  if [[ -z "$TOP_SORT" || "$TOP_SORT" == "mem" ]]; then
+    mem_rows=$(collect_top_procs mem "$TOP_LIMIT")
+  fi
+
+  if [[ "$JSON_OUTPUT" -eq 1 ]]; then
+    local cpu_json="" mem_json="" pid cpu rss comm first
+    first=1
+    while IFS=$'\t' read -r pid cpu rss comm; do
+      [[ -n "$pid" ]] || continue
+      [[ "$first" -eq 0 ]] && cpu_json+=","
+      first=0
+      cpu_json+="{\"pid\":${pid},\"cpu_pct\":${cpu},\"rss_bytes\":$((rss * 1024)),\"process\":\"$(json_escape "$comm")\"}"
+    done <<< "$cpu_rows"
+    first=1
+    while IFS=$'\t' read -r pid cpu rss comm; do
+      [[ -n "$pid" ]] || continue
+      [[ "$first" -eq 0 ]] && mem_json+=","
+      first=0
+      mem_json+="{\"pid\":${pid},\"cpu_pct\":${cpu},\"rss_bytes\":$((rss * 1024)),\"process\":\"$(json_escape "$comm")\"}"
+    done <<< "$mem_rows"
+    printf '{"version":"%s","dev_only":%s,"vitals":{"cpu_cores":%s,"cpu_used_pct":%s,"cpu_user_pct":%s,"cpu_sys_pct":%s,"load_1m":%s,"mem_total_bytes":%s,"mem_used_bytes":%s,"mem_compressed_bytes":%s,"mem_free_pct":%s,"swap_used_bytes":%s,"swap_total_bytes":%s},"top_cpu":[%s],"top_mem":[%s]}\n' \
+      "$VERSION" \
+      "$([[ "$TOP_DEV" -eq 1 ]] && echo true || echo false)" \
+      "$ncpu" "$cpu_used" "$cpu_user" "$cpu_sys" "${load_raw:-0}" \
+      "$((mem_total_kb * 1024))" "$((mem_used_kb * 1024))" "$((comp_kb * 1024))" "$mp_free" \
+      "$((swap_used_kb * 1024))" "$((swap_total_kb * 1024))" \
+      "$cpu_json" "$mem_json"
+    return 0
+  fi
+
+  printf '\n%sdevpurge top%s  %sv%s%s' "${C_BOLD}" "${C_RESET}" "${C_DIM}" "$VERSION" "${C_RESET}"
+  [[ "$TOP_DEV" -eq 1 ]] && printf '  %s DEV ONLY %s' "${C_BG_CYAN}" "${C_RESET}"
+  [[ "$TOP_WATCH" -eq 1 ]] && printf '  %s LIVE %s' "${C_BG_MAGENTA}" "${C_RESET}"
+  printf '\n'
+
+  log_section "System Vitals"
+  local c_cpu bar_cpu mem_used_pct c_mem bar_mem c_swap bar_swap swap_note
+  local cpu_val mem_val swap_val
+  c_cpu=$(pct_color "$cpu_used_int" 80 50)
+  bar_cpu=$(render_bar "$cpu_used_int" 100)
+  cpu_val=$(printf '%s%% used' "$cpu_used")
+  printf '  %-8s %s%-19s%s  %s%s%s  %s(%.1f%% user, %.1f%% sys  ·  load %s / %s cores)%s\n' \
+    "CPU" "$c_cpu" "$cpu_val" "${C_RESET}" "$c_cpu" "$bar_cpu" "${C_RESET}" \
+    "${C_DIM}" "$cpu_user" "$cpu_sys" "${load_raw:-0}" "$ncpu" "${C_RESET}"
+
+  mem_used_pct=$((100 - mp_free))
+  [[ "$mem_used_pct" -lt 0 ]] && mem_used_pct=0
+  c_mem=$(pct_color "$mem_used_pct" 85 65)
+  bar_mem=$(render_bar "$mem_used_kb" "$mem_total_kb")
+  mem_val=$(printf '%s / %s' "$(fmt_kb "$mem_used_kb")" "$(fmt_kb "$mem_total_kb")")
+  printf '  %-8s %s%-19s%s  %s%s%s  %s(%d%% free  ·  %s compressed)%s\n' \
+    "Memory" "$c_mem" "$mem_val" "${C_RESET}" \
+    "$c_mem" "$bar_mem" "${C_RESET}" \
+    "${C_DIM}" "$mp_free" "$(fmt_kb "$comp_kb")" "${C_RESET}"
+
+  if [[ "$swap_total_kb" -gt 0 ]]; then
+    if [[ "$swap_used_kb" -ge 2097152 ]]; then
+      c_swap="${C_BOLD}${C_RED}"; swap_note="high swap pressure"
+    elif [[ "$swap_used_kb" -ge 524288 ]]; then
+      c_swap="${C_BOLD}${C_YELLOW}"; swap_note="moderate swap"
+    else
+      c_swap="${C_GREEN}"; swap_note="healthy"
+    fi
+    bar_swap=$(render_bar "$swap_used_kb" "$swap_total_kb")
+    swap_val=$(printf '%s / %s' "$(fmt_kb "$swap_used_kb")" "$(fmt_kb "$swap_total_kb")")
+    printf '  %-8s %s%-19s%s  %s%s%s  %s(%s)%s\n' \
+      "Swap" "$c_swap" "$swap_val" "${C_RESET}" \
+      "$c_swap" "$bar_swap" "${C_RESET}" \
+      "${C_DIM}" "$swap_note" "${C_RESET}"
+  fi
+
+  if [[ -z "$TOP_SORT" || "$TOP_SORT" == "cpu" ]]; then
+    render_top_table "Top CPU" "cpu" "$cpu_rows"
+  fi
+  if [[ -z "$TOP_SORT" || "$TOP_SORT" == "mem" ]]; then
+    render_top_table "Top Memory" "mem" "$mem_rows"
+  fi
+
+  if [[ "$TOP_WATCH" -eq 0 ]]; then
+    printf '\n%s────────────────────────────────────────────────────────────────%s\n' "${C_DIM}" "${C_RESET}"
+    local hint="devpurge top -i"
+    [[ "$TOP_DEV" -eq 1 ]] && hint="devpurge top --dev -i"
+    printf '  %sTip%s   %s%s%s %s(pick & stop a runaway process)  ·  add -w for live mode%s\n\n' \
+      "${C_DIM}" "${C_RESET}" "${C_CYAN}" "$hint" "${C_RESET}" "${C_DIM}" "${C_RESET}"
+  fi
+}
+
+run_top_interactive() {
+  local cpu_rows mem_rows combined
+  cpu_rows=$(collect_top_procs cpu 20)
+  mem_rows=$(collect_top_procs mem 20)
+  combined=$(printf '%s\n%s\n' "$cpu_rows" "$mem_rows" | awk -F'\t' '
+    NF >= 4 && $1 != 0 && $1 != 1 && !seen[$1]++ { print $0 }
+  ')
+
+  if [[ -z "$combined" ]]; then
+    printf '  %sNo selectable processes found.%s\n' "${C_DIM}" "${C_RESET}"
+    return 0
+  fi
+
+  local sel
+  sel=$(printf '%s\n' "$combined" | while IFS=$'\t' read -r pid cpu rss comm; do
+    printf '%s\t%-7s  %6.1f%% CPU   %9s RAM   %s\n' "$pid" "$pid" "$cpu" "$(fmt_kb "$rss")" "$comm"
+  done | interactive_select "Select process(es) to stop")
+
+  if [[ -z "$sel" ]]; then
+    printf '\n  %sCancelled — no process stopped.%s\n\n' "${C_DIM}" "${C_RESET}"
+    return 0
+  fi
+
+  local pid_list=() p
+  while IFS= read -r p; do
+    [[ "$p" =~ ^[0-9]+$ ]] || continue
+    [[ "$p" -le 1 || "$p" -eq "$$" ]] && continue
+    pid_list+=("$p")
+  done <<< "$sel"
+
+  if [[ "${#pid_list[@]}" -eq 0 ]]; then
+    printf '\n  %sNo valid PIDs selected.%s\n\n' "${C_DIM}" "${C_RESET}"
+    return 0
+  fi
+
+  local sig_label="SIGTERM -> SIGKILL"
+  [[ "$KILL_FORCE" -eq 1 ]] && sig_label="SIGKILL"
+  if ! confirm "Stop ${#pid_list[@]} selected process(es) (${sig_label})?"; then
+    printf '  %sCancelled.%s\n\n' "${C_DIM}" "${C_RESET}"
+    return 0
+  fi
+
+  printf '\n'
+  local comm
+  for p in "${pid_list[@]}"; do
+    comm=$(ps -p "$p" -o comm= 2>/dev/null | sed 's|.*/||' || echo "unknown")
+    if [[ "$KILL_FORCE" -eq 1 ]]; then
+      kill -9 "$p" 2>/dev/null || true
+    else
+      kill "$p" 2>/dev/null || true
+      sleep 0.3
+      if kill -0 "$p" 2>/dev/null; then
+        kill -9 "$p" 2>/dev/null || true
+      fi
+    fi
+    if ! kill -0 "$p" 2>/dev/null; then
+      log_ok "PID $p" "stopped ($comm)" 0
+    else
+      log_warn "PID $p" "still running ($comm — may require sudo)"
+    fi
+  done
+  printf '\n'
+}
+
+run_top() {
+  if [[ ! "$TOP_LIMIT" =~ ^[0-9]+$ ]] || [[ "$TOP_LIMIT" -lt 1 ]]; then
+    echo "Error: --limit must be a positive integer" >&2
+    exit 1
+  fi
+  if [[ -n "$TOP_SORT" && "$TOP_SORT" != "cpu" && "$TOP_SORT" != "mem" ]]; then
+    echo "Error: --sort must be 'cpu' or 'mem'" >&2
+    exit 1
+  fi
+
+  if [[ "$INTERACTIVE" -eq 1 ]]; then
+    run_top_interactive
+    return 0
+  fi
+
+  if [[ "$TOP_WATCH" -eq 1 && "$JSON_OUTPUT" -eq 0 ]]; then
+    local buf
+    while true; do
+      buf=$(render_top_snapshot)
+      printf '\033[H\033[J%s\n  %sRefreshing every %ss — press Ctrl+C to exit%s\n' \
+        "$buf" "${C_DIM}" "$TOP_INTERVAL" "${C_RESET}"
+      sleep "$TOP_INTERVAL"
+    done
+  else
+    render_top_snapshot
+  fi
+}
+
 # ── Port Management Subcommands (ports / kill) ────────────────────────────────
 run_ports() {
   if ! command -v lsof >/dev/null 2>&1; then
@@ -1724,7 +2087,7 @@ build_apply_hint() {
 # ── Argument Parsing ──────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    ports|kill)
+    top|ports|kill)
       if [[ -z "$SUBCMD" ]]; then
         SUBCMD="$1"
         shift
@@ -1736,6 +2099,23 @@ while [[ $# -gt 0 ]]; do
     -f|--force)         KILL_FORCE=1; shift ;;
     -n|--dry-run)       DRY_RUN=1; shift ;;
     -i|--interactive)   INTERACTIVE=1; shift ;;
+    -w|--watch)         TOP_WATCH=1; shift ;;
+    --dev)              TOP_DEV=1; shift ;;
+    -l|--limit)
+      [[ $# -lt 2 ]] && { echo "Error: --limit requires a number" >&2; exit 1; }
+      TOP_LIMIT="$2"; shift 2 ;;
+    --limit=*)
+      TOP_LIMIT="${1#*=}"; shift ;;
+    --sort)
+      [[ $# -lt 2 ]] && { echo "Error: --sort requires 'cpu' or 'mem'" >&2; exit 1; }
+      TOP_SORT="$2"; shift 2 ;;
+    --sort=*)
+      TOP_SORT="${1#*=}"; shift ;;
+    --interval)
+      [[ $# -lt 2 ]] && { echo "Error: --interval requires seconds" >&2; exit 1; }
+      TOP_INTERVAL="$2"; shift 2 ;;
+    --interval=*)
+      TOP_INTERVAL="${1#*=}"; shift ;;
     -v|--verbose)       VERBOSE=1; shift ;;
     -y|--yes)           AUTO_YES=1; shift ;;
     --trash)            USE_TRASH=1; shift ;;
@@ -1807,7 +2187,10 @@ done
 init_colors
 
 # Dispatch subcommands
-if [[ "$SUBCMD" == "ports" ]]; then
+if [[ "$SUBCMD" == "top" ]]; then
+  run_top
+  exit 0
+elif [[ "$SUBCMD" == "ports" ]]; then
   run_ports
   exit 0
 elif [[ "$SUBCMD" == "kill" ]]; then
