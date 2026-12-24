@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.5.3"
+VERSION="1.5.4"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -1512,11 +1512,12 @@ safe_git() {
 }
 
 # True if `git status` could run commands chosen by the repo itself: filters in its
-# own config (other than the exact stock git-lfs ones), git-lfs settings such as
-# extensions that name a program, or submodules, which carry their own config. Also true if this cannot be determined.
+# own config (even git-lfs ones), git-lfs settings such as extensions that name a
+# program, or submodules, which carry their own config. Only setting names are
+# checked: values can span lines and imitate harmless ones. Also true if this cannot be determined.
 has_repo_commands() {
   local scope out rc grc
-  local stock='^filter\.lfs\.(clean git-lfs clean -- %f|smudge git-lfs smudge( --skip)? -- %f|process git-lfs filter-process( --skip)?)$|^lfs\.(repositoryformatversion|(.*\.)?(access|locksverify)) [A-Za-z0-9]+$'
+  local harmless='^lfs\.(repositoryformatversion|(.*\.)?(access|locksverify))$'
   # Git rejects --worktree unless this extension is on (and ignores that file then).
   # Git reads extensions without following includes, so do the same here.
   local scopes="--local" ext
@@ -1526,12 +1527,12 @@ has_repo_commands() {
   [[ "$ext" == "true" ]] && scopes="--local --worktree"
   for scope in $scopes; do
     rc=0
-    out=$(safe_git -C "$1" config "$scope" --includes --get-regexp '^(filter\..*\.(clean|smudge|process)|lfs\..*)$' 2>/dev/null) || rc=$?
+    out=$(safe_git -C "$1" config "$scope" --includes --name-only --get-regexp '^(filter\..*\.(clean|smudge|process)|lfs\..*)$' 2>/dev/null) || rc=$?
     [[ "$rc" -eq 1 ]] && continue
     [[ "$rc" -ne 0 ]] && return 0
     # No pipe: with pipefail, grep -q exiting early would hide a match
     grc=0
-    grep -Evq "$stock" <<< "$out" || grc=$?
+    grep -Evq "$harmless" <<< "$out" || grc=$?
     [[ "$grc" -ne 1 ]] && return 0
   done
   out=$(safe_git -C "$1" ls-files --stage 2>/dev/null) || return 0
