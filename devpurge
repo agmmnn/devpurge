@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.5.1"
+VERSION="1.5.2"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -289,6 +289,7 @@ run_cmd() {
 add_exclude() {
   local raw="${1%/}"
   [[ -z "$raw" ]] && return 0
+  [[ "$raw" == /* ]] || raw="$PWD/${raw#./}"
   EXCLUDES+=("$raw")
   if [[ -d "$raw" ]]; then
     local resolved
@@ -433,6 +434,19 @@ log_warn() {
   printf '  %s!%s %-14s %s\n' "${C_RED}" "${C_RESET}" "$name" "$detail"
 }
 
+# Skipped because something is using it: always shown, unlike other skips
+log_in_use() {
+  local name="$1" detail="$2"
+  SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+  add_json_item "$name" "in_use" 0 "$detail"
+  if [[ "$DEFER_RENDER" -eq 1 ]]; then
+    TABLE_ROWS+=("in_use|0|${name}|${detail}")
+    return 0
+  fi
+  [[ "$JSON_OUTPUT" -eq 1 ]] && return 0
+  printf '  %s⊘%s %-14s %s\n' "${C_YELLOW}" "${C_RESET}" "$name" "$detail"
+}
+
 render_cache_table() {
   [[ "$JSON_OUTPUT" -eq 1 ]] && return 0
   if [[ "${#TABLE_ROWS[@]}" -eq 0 ]]; then
@@ -462,6 +476,8 @@ render_cache_table() {
         icon_c="${C_GREEN}"; icon="✓"
       elif [[ "$st" == "warning" ]]; then
         icon_c="${C_RED}"; icon="!"
+      elif [[ "$st" == "in_use" ]]; then
+        icon_c="${C_YELLOW}"; icon="⊘"
       else
         icon_c="${C_YELLOW}"; icon="•"
       fi
@@ -680,8 +696,7 @@ mod_npm() {
     return 0
   fi
   local cache_dir
-  # Run npm from / so a .npmrc in the current project can't redirect the cache path
-  cache_dir=$(cd / && npm config get cache 2>/dev/null || echo "$HOME/.npm")
+  cache_dir=$(npm config get cache 2>/dev/null || echo "$HOME/.npm")
   [[ -z "$cache_dir" || "$cache_dir" == "undefined" ]] && cache_dir="$HOME/.npm"
   if is_excluded "$cache_dir"; then
     log_skip "npm" "excluded"
@@ -719,7 +734,7 @@ mod_npm() {
     return 0
   fi
   local npm_ok=1
-  (cd / && run_cmd npm cache clean --force) || npm_ok=0
+  run_cmd npm cache clean --force || npm_ok=0
   for d in ${npx_dirs[@]+"${npx_dirs[@]}"}; do
     remove_target "$d"
   done
@@ -847,6 +862,30 @@ mod_bun() {
   log_ok "bun" "$sp" "$freed_kb"
 }
 
+# Names of the tools whose uv/uvx process holds the cache lock, e.g. "ruff, my-mcp".
+# Prints nothing if the cache is free.
+uv_cache_users() {
+  local lock="$1/.lock" pids
+  [[ -e "$lock" ]] || return 0
+  pids=$(lsof -nPw -t -- "$lock" 2>/dev/null | paste -sd, -)
+  [[ -n "$pids" ]] || return 0
+  ps -ww -o pid=,command= -p "$pids" 2>/dev/null | awk '
+    {
+      name = ""; seen = 0
+      for (i = 2; i <= NF; i++) {
+        if (!seen) { if ($i ~ /(^|\/)uvx$/ || $i == "run") seen = 1; continue }
+        if ($i ~ /^(--from|--with|--python|-p|--index|--index-url|--directory|--project)$/) { i++; continue }
+        if ($i ~ /^-/) continue
+        name = $i; break
+      }
+      if (name == "") name = "uv (pid " $1 ")"
+      gsub(/\|/, "", name)
+      if (!(name in dup)) { dup[name] = 1; out = out (out == "" ? "" : ", ") name }
+    }
+    END { print (out == "" ? "another uv process" : out) }
+  '
+}
+
 mod_uv() {
   if ! has_working_cmd uv; then
     log_skip "uv" "not installed"
@@ -862,6 +901,13 @@ mod_uv() {
   before_kb=$(dir_kb "$cache_dir")
   if [[ "$before_kb" -eq 0 ]]; then
     log_skip "uv" "cache empty"
+    return 0
+  fi
+  # uv refuses to clean while a uv/uvx process (often an MCP server) holds the lock
+  local users
+  users=$(uv_cache_users "$cache_dir")
+  if [[ -n "$users" ]]; then
+    log_in_use "uv" "$(fmt_kb "$before_kb") kept, in use by: $users"
     return 0
   fi
   local sp
@@ -1453,6 +1499,34 @@ clean_projects() {
 }
 
 # ── Stale Git Worktree Cleaner ────────────────────────────────────────────────
+# Git for scanned repositories: core.fsmonitor in a repo's config can run a command
+safe_git() {
+  git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@"
+}
+
+# True if `git status` could run commands chosen by the repo itself: filters in its
+# own config (other than the exact stock git-lfs ones), or submodules, which carry
+# their own config. Also true if this cannot be determined.
+has_repo_commands() {
+  local scope out rc
+  local stock='^filter\.lfs\.(clean git-lfs clean -- %f|smudge git-lfs smudge( --skip)? -- %f|process git-lfs filter-process( --skip)?)$'
+  # Git rejects --worktree unless this extension is on (and ignores that file then)
+  local scopes="--local" ext
+  ext=$(safe_git -C "$1" config --local --includes --type=bool --get extensions.worktreeConfig 2>/dev/null) || {
+    [[ $? -eq 1 ]] || return 0
+  }
+  [[ "$ext" == "true" ]] && scopes="--local --worktree"
+  for scope in $scopes; do
+    rc=0
+    out=$(safe_git -C "$1" config "$scope" --includes --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null) || rc=$?
+    [[ "$rc" -eq 1 ]] && continue
+    [[ "$rc" -ne 0 ]] && return 0
+    printf '%s\n' "$out" | grep -Evq "$stock" && return 0
+  done
+  out=$(safe_git -C "$1" ls-files --stage 2>/dev/null) || return 0
+  grep -q '^160000 ' <<< "$out"
+}
+
 clean_worktrees() {
   if ! command -v git >/dev/null 2>&1; then
     log_skip "worktrees" "git not installed"
@@ -1488,15 +1562,15 @@ clean_worktrees() {
         if [[ "$is_first" -eq 1 ]]; then
           is_first=0
         elif [[ -d "$wt_path" ]]; then
-          if is_excluded "$wt_path" || has_keep_marker "$wt_path" "$abs_dir"; then
+          if is_excluded "$wt_path" || has_keep_marker "$wt_path" "$abs_dir" || has_repo_commands "$wt_path"; then
             protected_count=$((protected_count + 1))
           else
-            status_out=$(git -C "$wt_path" status --porcelain 2>/dev/null || echo "ERR")
+            status_out=$(safe_git -C "$wt_path" status --porcelain 2>/dev/null || echo "ERR")
             merged_ok=0
             if [[ -z "$status_out" ]]; then
               if [[ -z "$wt_branch" ]]; then
                 merged_ok=1
-              elif git -C "$repo_root" branch --merged HEAD 2>/dev/null | sed 's/^[*+ ]*//' | grep -Fxq "$wt_branch"; then
+              elif safe_git -C "$repo_root" branch --merged HEAD 2>/dev/null | sed 's/^[*+ ]*//' | grep -Fxq "$wt_branch"; then
                 merged_ok=1
               fi
             fi
@@ -1515,7 +1589,7 @@ clean_worktrees() {
         wt_path=""
         wt_branch=""
       fi
-    done < <(git -C "$repo_root" worktree list --porcelain 2>/dev/null; printf '\n')
+    done < <(safe_git -C "$repo_root" worktree list --porcelain 2>/dev/null; printf '\n')
   done < <(find "$abs_dir" -maxdepth 4 -type d -name ".git" 2>/dev/null || true)
 
   stop_spinner
@@ -1563,7 +1637,7 @@ clean_worktrees() {
   local r w s removed=0
   while IFS=$'\t' read -r r w s; do
     [[ -n "$r" && -n "$w" ]] || continue
-    if run_cmd git -C "$r" worktree remove "$w"; then
+    if run_cmd safe_git -C "$r" worktree remove "$w"; then
       removed=$((removed + 1))
     fi
   done < "$candidates_file"
@@ -2353,6 +2427,14 @@ fi
 [[ -n "$PROJECTS_DIR" ]] && validate_safe_root "--projects" "$PROJECTS_DIR"
 [[ -n "$WORKTREES_DIR" ]] && validate_safe_root "--worktrees" "$WORKTREES_DIR"
 
+# Package managers read config from the current folder (.npmrc, uv.toml, bunfig.toml,
+# poetry.toml, .yarnrc.yml...), which can redirect their cache path or even run code.
+# Resolve path arguments first, then run everything from $HOME, where only the
+# user's own config applies.
+[[ -n "$PROJECTS_DIR" ]] && PROJECTS_DIR=$(cd "$PROJECTS_DIR" && pwd -P)
+[[ -n "$WORKTREES_DIR" ]] && WORKTREES_DIR=$(cd "$WORKTREES_DIR" && pwd -P)
+cd "$HOME" || { echo "Error: cannot enter home directory: $HOME" >&2; exit 1; }
+
 # Handle read-only --discover mode directly
 if [[ "$DO_DISCOVER" -eq 1 ]]; then
   DRY_RUN=1
@@ -2453,6 +2535,7 @@ if [[ "${#MODULES_TO_RUN[@]}" -gt 0 ]]; then
         for row in "${TABLE_ROWS[@]}"; do
           printf '%s\n' "$row"
         done | sort -t'|' -k2,2rn | while IFS='|' read -r st kb name detail; do
+          [[ "$st" == "in_use" ]] && continue
           mod_id=$(label_to_module "$name")
           printf '%s\t%-14s %9s  %s\n' "$mod_id" "$name" "$(fmt_kb "$kb")" "$detail"
         done | interactive_select "Select caches to purge" | awk '!seen[$0]++'
