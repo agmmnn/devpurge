@@ -68,6 +68,9 @@ devpurge --worktrees ~/Projects --dry-run
 # 📁 Sweep stale project build & dependency folders untouched for 30+ days
 devpurge --projects ~/Projects --days 30 --dry-run
 
+# 🐍 Also remove Python virtualenvs that a lockfile can rebuild
+devpurge --projects ~/Projects --venvs --dry-run
+
 # 📊 Machine-readable JSON output (great for scripts, Raycast, or agents)
 devpurge --dry-run --json
 
@@ -92,12 +95,13 @@ devpurge --all
 | :--- | :--- |
 | **Default (safe caches)** | `npm`, `yarn`, `pnpm`, `bun`, `uv`, `pip`, `poetry`, `composer`, `brew`, `cargo`, `go`, `pod`, `deno`, `swiftpm`, `gradle` |
 | **`--ai`** | `ai` — Claude debug logs & MCP cache, Claude Desktop VM bundles, Cursor `Cache` / `CachedData` *(never touches logins, sessions, or transcripts)* |
-| **`--deep`** | Everything in `--ai` + `ide` (VS Code `CachedData`/`VSIXs`/`ShipIt`, JetBrains, `typescript`, `next-swc`), `playwright`, `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable simulators) |
+| **`--deep`** | Everything in `--ai` + `ide` (VS Code `CachedData`/`VSIXs`/`ShipIt`, JetBrains, `typescript`, `next-swc`), `playwright`, `headless` (stale headless Chrome profiles older than 24 hours and not in use), `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable simulators) |
 | **`--docker`** | Stopped containers, unused images, and build cache *(volumes stay safe unless `--docker-volumes` is passed)* |
 | **`--system`** | User crash & diagnostic reports *(and ASL logs via `sudo` only if present)* |
-| **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and Rust `target` *(verified via sibling `Cargo.toml`; respects `.devpurge-keep`)* |
+| **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, Rust `target` *(verified via sibling `Cargo.toml`)*, and Swift `.build` *(verified via sibling `Package.swift`)*; respects `.devpurge-keep` |
+| **`--projects <dir> --venvs`** | Also `.venv` / `venv`, only with a `uv.lock` or `poetry.lock` alongside and when not in use *(others are kept and listed)* |
 | **`--worktrees <dir>`** | Secondary git worktrees that are **both clean and merged** *(dirty or unmerged worktrees are always kept)* |
-| **Review (report-only)** | Automatically surfaces large items `devpurge` **never deletes**: Ollama/Hugging Face/LM Studio/Whisper models, Codex runtimes, Docker/OrbStack/Colima VMs, Android AVDs, Xcode Archives, `~/Downloads` |
+| **Review (report-only)** | Automatically surfaces large items `devpurge` **never deletes**: Ollama/Hugging Face/LM Studio/Whisper models, Codex runtimes, Docker/OrbStack/Colima VMs, Android AVDs, Xcode Archives, iOS Simulator runtimes, Apple developer docs, Chrome's on-device AI model, Claude/Codex/Antigravity history, Cursor and T3 Code databases, TaskRecorder recordings, Wrangler local state (with `--projects`), `~/Downloads`. Each comes with a short hint on how to free it |
 
 ## 🛠️ Subcommands & Options
 
@@ -111,12 +115,13 @@ devpurge --all
 | `--trash` | Move deleted files/dirs to `~/.Trash` instead of `rm -rf` |
 | `--only <list>` | Run only selected comma-separated modules (e.g. `bun,uv,ai`) |
 | `--ai` | Include AI-era caches (`Claude`, `Cursor`) |
-| `--deep` | Include `--ai`, IDE, Playwright, Electron/node-gyp, and Xcode/simulator caches |
+| `--deep` | Include `--ai`, IDE, Playwright, headless Chrome profiles, Electron/node-gyp, and Xcode/simulator caches |
 | `--docker` | Prune unused Docker containers, images, and build cache |
 | `--docker-volumes` | Also prune unused Docker volumes *(requires `--docker` + confirmation)* |
 | `--system` | Clean crash and diagnostic logs |
 | `--all` | Run defaults + `--deep` + `--docker` + `--system` |
 | `--projects <dir>` | Clean project artifacts inside `<dir>` *(refuses `/` and `$HOME`)* |
+| `--venvs` | With `--projects`, also remove lockfile-backed Python virtualenvs that are not in use |
 | `--days <N>` | With `--projects`, only remove folders untouched for `N` days |
 | `--worktrees <dir>` | Remove clean, merged secondary git worktrees under `<dir>` |
 | `--exclude <path>` | Exclude a path and its subtree *(repeatable)* |

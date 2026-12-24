@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -62,7 +62,12 @@ stop_spinner() {
   fi
 }
 
-trap 'stop_spinner' EXIT INT TERM
+IN_USE_FILE=""
+cleanup_on_exit() {
+  stop_spinner
+  [[ -n "$IN_USE_FILE" ]] && rm -f "$IN_USE_FILE"
+}
+trap 'cleanup_on_exit' EXIT INT TERM
 
 # ── Configuration & Flags ─────────────────────────────────────────────────────
 DRY_RUN=0
@@ -88,12 +93,13 @@ TOP_WATCH=0
 TOP_INTERVAL=2
 PROJECTS_DIR=""
 PROJECTS_DAYS=0
+DO_VENVS=0
 WORKTREES_DIR=""
 ONLY_LIST=""
 EXCLUDES=()
 
 DEFAULT_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle"
-ALL_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle ai ide playwright electron xcode docker system"
+ALL_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle ai ide playwright headless electron xcode docker system"
 
 TOTAL_ESTIMATED_KB=0
 CLEANED_COUNT=0
@@ -101,6 +107,8 @@ SKIPPED_COUNT=0
 WARN_COUNT=0
 JSON_ITEMS=()
 JSON_REVIEWS=()
+# Report-only findings from --projects, tab-separated: label, path, min_kb, hint
+PROJECT_NOTES=()
 
 # Collected display rows for ranked table output:
 # Format: status|kb|name|detail
@@ -144,13 +152,16 @@ Options:
       --trash               Move deleted files/dirs to ~/.Trash instead of rm -rf
       --only <list>         Run only comma-separated modules (e.g. bun,uv,ai)
       --ai                  Include AI-era caches (Claude debug/MCP/VM, Cursor cache)
-      --deep                Include AI, IDE (VS Code/JetBrains), Playwright, Electron, Xcode
+      --deep                Include AI, IDE (VS Code/JetBrains), Playwright, headless
+                            Chrome profiles, Electron, Xcode
       --docker              Prune unused Docker containers/images/cache (keeps volumes)
       --docker-volumes      Also prune unused Docker volumes (requires --docker; DESTRUCTIVE)
       --system              Clean user crash/diagnostic logs (and ASL logs if present)
       --all                 Run defaults + --deep + --docker + --system
                             (excludes --projects, --worktrees, and --docker-volumes)
       --projects <dir>      Clean build/dep dirs under <dir> (respects .devpurge-keep)
+      --venvs               With --projects, also remove .venv/venv dirs that have a uv.lock or
+                            poetry.lock next to them and are not in use
       --days <N>            With --projects, only clean dirs untouched for N days (default: 0)
       --worktrees <dir>     Detect & remove clean, merged secondary git worktrees under <dir>
       --exclude <path>      Exclude a path and its subtree (repeatable)
@@ -170,6 +181,7 @@ Examples:
   devpurge --all -i
   devpurge --projects ~/Documents/Github --dry-run
   devpurge --projects ~/Documents/Github -i
+  devpurge --projects ~/Documents/Github --venvs --dry-run
   devpurge --worktrees ~/Projects --dry-run
   devpurge top
   devpurge top --dev -i
@@ -240,9 +252,9 @@ add_json_item() {
 }
 
 add_json_review() {
-  local label="$1" path="$2" kb="$3"
+  local label="$1" path="$2" kb="$3" hint="${4:-}"
   local bytes=$((kb * 1024))
-  JSON_REVIEWS+=("{\"label\":\"$(json_escape "$label")\",\"path\":\"$(json_escape "$path")\",\"bytes\":${bytes}}")
+  JSON_REVIEWS+=("{\"label\":\"$(json_escape "$label")\",\"path\":\"$(json_escape "$path")\",\"bytes\":${bytes},\"hint\":\"$(json_escape "$hint")\"}")
 }
 
 dir_kb() {
@@ -310,6 +322,25 @@ has_keep_marker() {
     cur=$(dirname "$cur")
   done
   return 1
+}
+
+# Record command lines and open files of the user's processes, so that directories
+# in active use can be kept. Take a fresh snapshot right before each cleanup.
+snapshot_in_use() {
+  [[ -n "$IN_USE_FILE" ]] || IN_USE_FILE=$(mktemp)
+  : > "$IN_USE_FILE"
+  lsof -nPw -Fn -u "$(id -u)" 2>/dev/null >> "$IN_USE_FILE" || true
+  # No lsof output means usage is unknown: leave the file empty (see path_in_use)
+  [[ -s "$IN_USE_FILE" ]] || return 0
+  ps -axww -o command= 2>/dev/null >> "$IN_USE_FILE" || true
+}
+
+# True if a running process uses the directory, or if usage cannot be determined
+path_in_use() {
+  local dir="$1" real
+  [[ -n "$IN_USE_FILE" && -s "$IN_USE_FILE" ]] || return 0
+  real=$(cd "$dir" 2>/dev/null && pwd -P) || return 0
+  grep -qF -e "$dir/" -e "$real/" "$IN_USE_FILE"
 }
 
 remove_target() {
@@ -655,29 +686,49 @@ mod_npm() {
     log_skip "npm" "excluded"
     return 0
   fi
-  local before_kb
-  before_kb=$(dir_kb "$cache_dir/_cacache" "$cache_dir/_npx")
-  [[ "$before_kb" -eq 0 ]] && before_kb=$(dir_kb "$cache_dir")
+  # `npm cache clean` only clears _cacache, so npx installs are removed here.
+  # Packages a running process was started from (e.g. MCP servers) are kept.
+  local npx_dirs=() npx_kept=0 d
+  if [[ -d "$cache_dir/_npx" ]]; then
+    snapshot_in_use
+    for d in "$cache_dir/_npx"/*/; do
+      d="${d%/}"
+      [[ -d "$d" ]] || continue
+      is_excluded "$d" && continue
+      if path_in_use "$d"; then
+        npx_kept=$((npx_kept + 1))
+        continue
+      fi
+      npx_dirs+=("$d")
+    done
+  fi
+  local before_kb sp
+  before_kb=$(dir_kb "$cache_dir/_cacache" ${npx_dirs[@]+"${npx_dirs[@]}"})
+  sp=$(short_path "$cache_dir")
+  [[ "$npx_kept" -gt 0 ]] && sp+=" ($npx_kept npx in use, kept)"
   if [[ "$before_kb" -eq 0 ]]; then
     log_skip "npm" "cache empty"
     return 0
   fi
-  local sp
-  sp=$(short_path "$cache_dir")
   if [[ "$DRY_RUN" -eq 1 ]]; then
     record_kb "$before_kb"
     log_dry "npm" "$sp" "$before_kb"
     return 0
   fi
-  if run_cmd npm cache clean --force; then
-    local after_kb freed_kb
-    after_kb=$(dir_kb "$cache_dir/_cacache" "$cache_dir/_npx")
-    freed_kb=$((before_kb - after_kb))
-    [[ "$freed_kb" -lt 0 ]] && freed_kb=0
-    record_kb "$freed_kb"
+  local npm_ok=1
+  run_cmd npm cache clean --force || npm_ok=0
+  for d in ${npx_dirs[@]+"${npx_dirs[@]}"}; do
+    remove_target "$d"
+  done
+  local after_kb freed_kb
+  after_kb=$(dir_kb "$cache_dir/_cacache" ${npx_dirs[@]+"${npx_dirs[@]}"})
+  freed_kb=$((before_kb - after_kb))
+  [[ "$freed_kb" -lt 0 ]] && freed_kb=0
+  record_kb "$freed_kb"
+  if [[ "$npm_ok" -eq 1 ]]; then
     log_ok "npm" "$sp" "$freed_kb"
   else
-    log_warn "npm" "cleanup failed"
+    log_warn "npm" "npm cache clean failed"
   fi
 }
 
@@ -1074,6 +1125,21 @@ mod_playwright() {
     "$HOME/.cache/puppeteer"
 }
 
+# Throwaway profiles that headless Chrome leaves behind (scoped_dir*).
+# Only those older than 24 hours and not open in any process are removed.
+mod_headless() {
+  local base="$HOME/Library/Application Support" stale=() d
+  snapshot_in_use
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    path_in_use "$d" && continue
+    stale+=("$d")
+  done < <(find "$base/Google"/*-headless "$base"/Chromium-headless \
+    -mindepth 1 -maxdepth 1 -type d -name "scoped_dir*" -mmin +1440 2>/dev/null || true)
+  clean_paths "headless" "${#stale[@]} stale headless Chrome profile(s)" \
+    ${stale[@]+"${stale[@]}"}
+}
+
 mod_electron() {
   clean_paths "electron" "electron, electron-builder, node-gyp" \
     "$HOME/Library/Caches/electron" \
@@ -1172,9 +1238,13 @@ clean_projects() {
   kept_file=$(mktemp)
   sized_file=$(mktemp)
 
-  # Single-pass pruned traversal (never descends into .git, venvs, or matched artifact dirs)
+  # Single-pass pruned traversal (never descends into .git, venvs, or matched artifact dirs).
+  # Venvs, .build and .wrangler/state are only candidates here; the loop below decides.
   find "$abs_dir" \
-    \( -type d \( -name ".git" -o -name ".venv" -o -name "venv" -o -name ".tox" -o -name "Pods" \) -prune \) -o \
+    \( -type d \( -name ".git" -o -name ".tox" -o -name "Pods" \) -prune \) -o \
+    \( -type d \( -name ".venv" -o -name "venv" \) -prune ${mtime_args[@]+"${mtime_args[@]}"} -print \) -o \
+    \( -type d -path "*/.wrangler/state" -prune -print \) -o \
+    \( -type d -name ".build" -prune ${mtime_args[@]+"${mtime_args[@]}"} -print \) -o \
     \( -type d \( \
       -name "node_modules" -o \
       -name ".next" -o \
@@ -1193,17 +1263,47 @@ clean_projects() {
       done
     ' _ {} + \) >> "$found_file" 2>/dev/null || true
 
-  local count=0 skipped_keep=0 line
+  [[ "$DO_VENVS" -eq 1 ]] && snapshot_in_use
+
+  local count=0 skipped_keep=0 venv_in_use=0 venv_no_lock=0 line parent
   while IFS= read -r line; do
     [[ -n "$line" && -d "$line" ]] || continue
     if is_excluded "$line" || has_keep_marker "$line" "$abs_dir"; then
       skipped_keep=$((skipped_keep + 1))
       continue
     fi
+    parent=$(dirname "$line")
+    case "$line" in
+      */.wrangler/state)
+        PROJECT_NOTES+=("Wrangler local state"$'\t'"$line"$'\t'"51200"$'\t'"Local D1/R2/KV data; delete only if you can recreate it")
+        continue
+        ;;
+      */.build)
+        [[ -f "$parent/Package.swift" ]] || continue
+        ;;
+      */.venv|*/venv)
+        [[ "$DO_VENVS" -eq 1 && -f "$line/pyvenv.cfg" ]] || continue
+        if [[ ! -f "$parent/uv.lock" && ! -f "$parent/poetry.lock" ]]; then
+          venv_no_lock=$((venv_no_lock + 1))
+          PROJECT_NOTES+=("Virtualenv, no lockfile"$'\t'"$line"$'\t'"0"$'\t'"Packages may not be recorded anywhere; check before deleting")
+          continue
+        fi
+        if path_in_use "$line"; then
+          venv_in_use=$((venv_in_use + 1))
+          continue
+        fi
+        ;;
+    esac
     printf '%s\0' "$line" >> "$kept_file"
     count=$((count + 1))
   done < "$found_file"
   rm -f "$found_file"
+
+  if [[ "$JSON_OUTPUT" -eq 0 && $((venv_in_use + venv_no_lock)) -gt 0 ]]; then
+    stop_spinner
+    printf '  %sVirtualenvs kept: %d in use, %d without uv.lock/poetry.lock%s\n\n' \
+      "${C_DIM}" "$venv_in_use" "$venv_no_lock" "${C_RESET}"
+  fi
 
   if [[ "$count" -eq 0 ]]; then
     stop_spinner
@@ -1470,33 +1570,62 @@ clean_worktrees() {
 
 # ── Review Section (Report-Only — NEVER deleted, sorted largest-first) ────────
 show_review() {
+  local as="$HOME/Library/Application Support"
+  local assets="/System/Library/AssetsV2"
+  local t=$'\t'
+  # label, path, minimum KB, how to free it
   local entries=(
-    "Codex CLI runtimes|$HOME/.cache/codex-runtimes|51200"
-    "Ollama local LLM models|$HOME/.ollama/models|51200"
-    "Hugging Face model cache|$HOME/.cache/huggingface|51200"
-    "LM Studio models|$HOME/.lmstudio/models|51200"
-    "Whisper models|$HOME/.cache/whisper|51200"
-    "Docker Desktop VM disk|$HOME/Library/Containers/com.docker.docker/Data/vms|51200"
-    "OrbStack VM data|$HOME/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data|51200"
-    "Colima VM data|$HOME/.colima|51200"
-    "Android Emulator AVDs|$HOME/.android/avd|51200"
-    "Xcode release Archives|$HOME/Library/Developer/Xcode/Archives|51200"
-    "Xcode iOS DeviceSupport|$HOME/Library/Developer/Xcode/iOS DeviceSupport|51200"
-    "Downloads folder|$HOME/Downloads|512000"
+    "Codex CLI runtimes${t}$HOME/.cache/codex-runtimes${t}51200${t}Delete the folder; Codex downloads it again when needed"
+    "Ollama local LLM models${t}$HOME/.ollama/models${t}51200${t}ollama list, then ollama rm <model>"
+    "Hugging Face model cache${t}$HOME/.cache/huggingface${t}51200${t}Delete models you no longer use from the hub folder"
+    "LM Studio models${t}$HOME/.lmstudio/models${t}51200${t}Delete from My Models in LM Studio"
+    "Whisper models${t}$HOME/.cache/whisper${t}51200${t}Delete the folder; models download again on use"
+    "Docker Desktop VM disk${t}$HOME/Library/Containers/com.docker.docker/Data/vms${t}51200${t}devpurge --docker removes unused images and build cache"
+    "OrbStack VM data${t}$HOME/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data${t}51200${t}Remove unused containers, images and machines in OrbStack"
+    "Colima VM data${t}$HOME/.colima${t}51200${t}colima delete removes the VM and everything in it"
+    "Android Emulator AVDs${t}$HOME/.android/avd${t}51200${t}Delete unused devices in Android Studio's Device Manager"
+    "Xcode release Archives${t}$HOME/Library/Developer/Xcode/Archives${t}51200${t}Delete old builds in Xcode > Window > Organizer"
+    "Xcode iOS DeviceSupport${t}$HOME/Library/Developer/Xcode/iOS DeviceSupport${t}51200${t}Delete versions of iOS you no longer debug on"
+    "iOS Simulator runtimes${t}$assets/com_apple_MobileAsset_iOSSimulatorRuntime${t}51200${t}xcrun simctl runtime list, then xcrun simctl runtime delete <id>"
+    "Apple developer docs${t}$assets/com_apple_MobileAsset_AppleDeveloperDocumentation${t}51200${t}Remove in Xcode > Settings > Components"
+    "Antigravity history${t}$HOME/.gemini/antigravity${t}51200${t}Conversations and their files; deleting loses that history"
+    "Claude Code history${t}$HOME/.claude/projects${t}51200${t}Lower cleanupPeriodDays in ~/.claude/settings.json to keep less"
+    "Codex session history${t}$HOME/.codex/sessions${t}51200${t}Delete old year/month folders; those sessions can't be resumed"
+    "Cursor state database${t}$as/Cursor/User/globalStorage/state.vscdb${t}512000${t}Holds chat history; delete old chats in Cursor, not this file"
+    "T3 Code database${t}$HOME/.t3/userdata/statev2.sqlite${t}512000${t}Holds threads; delete old threads in T3 Code, not this file"
+    "HyperFrames browser${t}$HOME/.cache/hyperframes/chrome${t}51200${t}Delete the folder if you no longer render with HyperFrames"
+    "Downloads folder${t}$HOME/Downloads${t}512000${t}Sort by size in Finder and delete what you're done with"
   )
+
+  local p name
+  for p in "$as/Google"/Chrome*/OptGuideOnDeviceModel; do
+    [[ -d "$p" ]] || continue
+    name=$(basename "$(dirname "$p")")
+    entries+=("$name AI model${t}$p${t}51200${t}Quit $name, then delete the folder; it may download again")
+  done
+  for p in "$HOME"/.hermes/tools/chromium-*; do
+    [[ -d "$p" ]] || continue
+    entries+=("Hermes browser${t}$p${t}51200${t}If there are several versions, the older ones may be unused")
+  done
+  for p in "$as/TaskRecorder/recordings"/*; do
+    [[ -d "$p" ]] || continue
+    if [[ -f "$p.zip" ]]; then
+      entries+=("TaskRecorder recording${t}$p${t}51200${t}A .zip of the same name exists; test it with unzip -t, then keep one")
+    else
+      entries+=("TaskRecorder recording${t}$p${t}51200${t}Delete it if you no longer need the recording")
+    fi
+  done
+  entries+=(${PROJECT_NOTES[@]+"${PROJECT_NOTES[@]}"})
 
   local tmp_rev
   tmp_rev=$(mktemp)
-  local entry label path min_kb sz
+  local entry label path min_kb hint sz
   for entry in "${entries[@]}"; do
-    label="${entry%%|*}"
-    local rest="${entry#*|}"
-    path="${rest%%|*}"
-    min_kb="${rest#*|}"
+    IFS=$'\t' read -r label path min_kb hint <<< "$entry"
     [[ -e "$path" ]] || continue
     sz=$(dir_kb "$path")
     [[ "$sz" -lt "$min_kb" ]] && continue
-    printf '%d|%s|%s\n' "$sz" "$label" "$path" >> "$tmp_rev"
+    printf '%d\t%s\t%s\t%s\n' "$sz" "$label" "$path" "$hint" >> "$tmp_rev"
   done
 
   if [[ ! -s "$tmp_rev" ]]; then
@@ -1505,8 +1634,8 @@ show_review() {
   fi
 
   local shown=0
-  while IFS='|' read -r sz label path; do
-    add_json_review "$label" "$path" "$sz"
+  while IFS=$'\t' read -r sz label path hint; do
+    add_json_review "$label" "$path" "$sz" "$hint"
     if [[ "$JSON_OUTPUT" -eq 0 ]]; then
       if [[ "$shown" -eq 0 ]]; then
         log_section "Review (report-only — never deleted)"
@@ -1514,9 +1643,10 @@ show_review() {
       printf '  %s%9s%s  %-26s %s%s%s\n' \
         "${C_MAGENTA}" "$(fmt_kb "$sz")" "${C_RESET}" \
         "$label" "${C_DIM}" "$(short_path "$path")" "${C_RESET}"
+      printf '             %s↳ %s%s\n' "${C_DIM}" "$hint" "${C_RESET}"
     fi
     shown=$((shown + 1))
-  done < <(sort -t'|' -k1,1rn "$tmp_rev")
+  done < <(sort -t$'\t' -k1,1rn "$tmp_rev")
   rm -f "$tmp_rev"
 }
 
@@ -2078,6 +2208,7 @@ build_apply_hint() {
     fi
   fi
   [[ -n "$PROJECTS_DIR" ]] && cmd+=" --projects $(short_path "$PROJECTS_DIR")"
+  [[ "$DO_VENVS" -eq 1 ]] && cmd+=" --venvs"
   [[ "$PROJECTS_DAYS" -gt 0 ]] && cmd+=" --days $PROJECTS_DAYS"
   [[ -n "$WORKTREES_DIR" ]] && cmd+=" --worktrees $(short_path "$WORKTREES_DIR")"
   [[ "$USE_TRASH" -eq 1 ]] && cmd+=" --trash"
@@ -2145,6 +2276,7 @@ while [[ $# -gt 0 ]]; do
       PROJECTS_DIR="$2"; shift 2 ;;
     --projects=*)
       PROJECTS_DIR="${1#*=}"; shift ;;
+    --venvs)            DO_VENVS=1; shift ;;
     --days)
       [[ $# -lt 2 ]] && { echo "Error: --days requires a number" >&2; exit 1; }
       PROJECTS_DAYS="$2"; shift 2 ;;
@@ -2163,7 +2295,7 @@ while [[ $# -gt 0 ]]; do
     --list)
       echo "Default modules: $DEFAULT_MODULES"
       echo "AI / IDE:        ai ide"
-      echo "Deep modules:    ai ide playwright electron xcode"
+      echo "Deep modules:    ai ide playwright headless electron xcode"
       echo "Extra modules:   docker system"
       exit 0 ;;
     -V|--version)
@@ -2205,6 +2337,11 @@ fi
 
 if [[ "$DO_DOCKER_VOLUMES" -eq 1 && "$DO_DOCKER" -eq 0 && ",$ONLY_LIST," != *",docker,"* ]]; then
   echo "Error: --docker-volumes must be combined with --docker" >&2
+  exit 1
+fi
+
+if [[ "$DO_VENVS" -eq 1 && -z "$PROJECTS_DIR" ]]; then
+  echo "Error: --venvs must be combined with --projects <dir>" >&2
   exit 1
 fi
 
@@ -2255,7 +2392,7 @@ else
     MODULES_TO_RUN+=(ai)
   fi
   if [[ "$DO_DEEP" -eq 1 ]]; then
-    MODULES_TO_RUN+=(ide playwright electron xcode)
+    MODULES_TO_RUN+=(ide playwright headless electron xcode)
   fi
   if [[ "$DO_DOCKER" -eq 1 ]]; then
     MODULES_TO_RUN+=(docker)
