@@ -42,12 +42,28 @@ ln -s "$(pwd)/devpurge/devpurge" /usr/local/bin/devpurge
 
 ## 🚀 Quick Start
 
+Run **`devpurge`** to open the guided menu. If you're unsure where to start, press **Enter** for a read-only disk report.
+
+```text
+  What would you like to do?
+  › 1  Explore disk usage   Largest caches and files · read only
+    2  Clean caches         Choose tools by size after scanning
+    3  Clean projects       Dependencies and build folders
+    4  Git worktrees        Only clean, merged checkouts
+    5  Claude temp files    Idle sessions older than 24 hours
+    6  Processes & ports    Inspect CPU, memory or dev servers
+```
+
+Use **↑/↓** and **Enter** or a number. Press **b** to go back or **q** to quit. The menu shows the equivalent command for each task. When picking items, use **Tab** in `fzf` or enter numbers separated by commas. Guided cleanup asks for confirmation before deleting anything.
+
+**For scripts**, running without arguments now prints help when input or output is redirected. Use `devpurge --yes` for the previous automatic default cleanup.
+
 ```bash
 # 👀 Preview reclaimable space + large items to review (deletes nothing)
 devpurge --dry-run
 
-# 🧹 Clean safe, re-downloadable dev caches
-devpurge
+# 🧹 Clean default caches immediately without the menu
+devpurge --yes
 
 # 🎯 Interactively pick which caches or project folders to delete (uses fzf if installed)
 devpurge --all -i
@@ -111,6 +127,7 @@ devpurge --all
 
 | Command / Flag | What it does |
 | :--- | :--- |
+| `devpurge` | Open the guided menu in a terminal |
 | `devpurge top` | Instant CPU, memory, swap vitals + Top CPU & RAM hogs (`--dev`, `-l <N>`, `--sort cpu\|mem`, `-w`/`--watch`, `-i`, `--json`) |
 | `devpurge ports` | List all active TCP `LISTEN` ports (`PORT`, `PID`, `PROCESS`; supports `--json`) |
 | `devpurge kill <port...>` | Stop process(es) listening on port(s) (`SIGTERM` → `SIGKILL`; supports `-f`/`--force`, `--dry-run`, `--json`) |

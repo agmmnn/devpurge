@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -128,8 +128,11 @@ Usage:
   devpurge ports [--json]
   devpurge kill [-f|--force] [-n|--dry-run] <port...>
 
-Default (no flags):
-  Cleans safe, re-downloadable caches only:
+No arguments:
+  Open the guided menu in a terminal, or print help when redirected.
+  Use --dry-run to preview or --yes to clean default caches directly.
+
+Default caches:
     npm, node, yarn, pnpm, bun, uv, pip, poetry, composer, brew, cargo, go,
     pod, deno, swiftpm, gradle
   Never deletes project folders, git worktrees, or Docker volumes unless asked.
@@ -581,15 +584,16 @@ interactive_select() {
     return 0
   fi
 
-  if command -v fzf >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+  # Both stdin and stdout are pipes here. fzf reads keys from the terminal.
+  if command -v fzf >/dev/null 2>&1 && [[ -t 2 && "${TERM:-dumb}" != dumb ]]; then
     local sel
-    sel=$(fzf --multi \
+    sel=$(FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE= fzf --multi \
       --reverse \
       --height=60% \
       --border=rounded \
       --delimiter=$'\t' \
       --with-nth=2 \
-      --header="$header  (Tab: select, Ctrl-A: all, Enter: confirm, Esc: cancel)" \
+      --header="$header · Tab toggle · Ctrl-A all · Enter accept · Esc cancel" \
       --bind='ctrl-a:select-all' < "$input_file" || true)
     rm -f "$input_file"
     if [[ -n "$sel" ]]; then
@@ -1498,6 +1502,14 @@ clean_projects() {
       }
     ' "$sized_file" | interactive_select "Select project artifact dir(s) to clean" > "$selected_file"
 
+    if [[ -s "$selected_file" && "${DEVPURGE_GUIDED:-}" == 1 ]]; then
+      sed 's/^/  /' "$selected_file"
+      if ! confirm "Permanently delete these project folders?"; then
+        rm -f "$selected_file" "$sized_file"
+        log_skip "projects" "cancelled by user"
+        return 0
+      fi
+    fi
     local sel_count=0 sel_kb=0 spath
     while IFS= read -r spath; do
       [[ -n "$spath" && -d "$spath" ]] || continue
@@ -1858,6 +1870,10 @@ clean_claude_tmp() {
   else
     chosen=$(cut -f1 "$shown_file")
     confirm "Remove temp files of $count Claude Code session(s) (~$(fmt_kb "$total_kb"))? Files not saved elsewhere are lost" || chosen=""
+  fi
+  if [[ -n "$chosen" && "$INTERACTIVE" -eq 1 && "${DEVPURGE_GUIDED:-}" == 1 ]]; then
+    printf '  %s\n' "$chosen"
+    confirm "Permanently delete selected temp files? Unsaved files will be lost" || chosen=""
   fi
   rm -f "$shown_file"
   if [[ -z "$chosen" ]]; then
@@ -2528,8 +2544,151 @@ build_apply_hint() {
   [[ -n "$WORKTREES_DIR" ]] && cmd+=" --worktrees $(short_path "$WORKTREES_DIR")"
   [[ "$DO_CLAUDE_TMP" -eq 1 ]] && cmd+=" --claude-tmp"
   [[ "$USE_TRASH" -eq 1 ]] && cmd+=" --trash"
+  [[ "$cmd" == devpurge ]] && cmd+=" --yes"
   printf '%s' "$cmd"
 }
+
+# ── Guided launcher ───────────────────────────────────────────────────────────
+# Return the highlighted index in MENU_CHOICE. Use line input on narrow or basic terminals.
+menu_pick() {
+  local title="$1" back="$2" key seq i mark style
+  shift 2
+  local count=$(($# / 2)) index=0
+  local items=("$@")
+  printf '\n  %s%s%s\n' "$C_BOLD" "$title" "$C_RESET"
+  while :; do
+    for ((i=0; i<count; i++)); do
+      mark=" " style=""
+      if [[ "$i" -eq "$index" ]]; then mark="›" style="$C_BOLD$C_CYAN"; fi
+      printf '  %s%s %d  %-20s%s %s%s%s\n' "$style" "$mark" "$((i+1))" \
+        "${items[i*2]}" "$C_RESET" "$C_DIM" "${items[i*2+1]}" "$C_RESET"
+    done
+    if [[ "${TERM:-dumb}" == dumb || "${COLUMNS:-80}" -lt 76 ]]; then
+      printf '  1–%d · Enter for %d · %s · q quit > ' "$count" "$((index+1))" "$back"
+      IFS= read -r key || exit 0
+    else
+      printf '  %s↑↓ move · Enter select · 1–%d jump · %s · q quit%s' "$C_DIM" "$count" "$back" "$C_RESET"
+      IFS= read -rsn1 key || exit 0
+      if [[ "$key" == $'\e' ]]; then
+        seq=""
+        IFS= read -rsn2 -t 1 seq || :
+        case "$seq" in
+          '[A'|OA) key=k ;;
+          '[B'|OB) key=j ;;
+          *) key=b ;;
+        esac
+      fi
+      printf '\r\033[%dA\033[J' "$count"
+    fi
+    case "$key" in
+      q|Q) exit 0 ;;
+      b|B) return 1 ;;
+      j|J) index=$(((index+1)%count)) ;;
+      k|K) index=$(((index+count-1)%count)) ;;
+      '') break ;;
+      [1-9]) if ((key <= count)); then index=$((key-1)); break; fi ;;
+    esac
+  done
+  MENU_CHOICE=$((index+1))
+  printf '  %s› %s%s\n' "$C_CYAN" "${items[index*2]}" "$C_RESET"
+}
+
+menu_directory() {
+  local path
+  while :; do
+    printf '  Folder [%s] (b back, q quit) > ' "$(short_path "$PWD")"
+    IFS= read -r path || exit 0
+    case "$path" in
+      q) exit 0 ;;
+      b) return 1 ;;
+      '') path="$PWD" ;;
+      '~'/*) path="$HOME/${path:2}" ;;
+    esac
+    [[ "$path" == /* ]] || path="$PWD/$path"
+    (validate_safe_root "scan" "$path") || continue
+    MENU_DIR="$path"
+    return 0
+  done
+}
+
+guided_menu() {
+  local MENU_CHOICE MENU_DIR args reply
+  printf '\n  %sdevpurge%s  %sv%s  ·  %s free%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" \
+    "$VERSION" "$(fmt_kb "$(avail_disk_kb)")" "$C_RESET"
+  printf '  Preview first. Nothing is removed without confirmation.\n'
+  while :; do
+    menu_pick "What would you like to do?" "b exit" \
+      "Explore disk usage" "Largest caches and files · read only" \
+      "Clean caches" "Choose tools by size after scanning" \
+      "Clean projects" "Dependencies and build folders" \
+      "Git worktrees" "Only clean, merged checkouts" \
+      "Claude temp files" "Idle sessions older than 24 hours" \
+      "Processes & ports" "Inspect CPU, memory or dev servers" || return 0
+    case "$MENU_CHOICE" in
+      1) args=(--discover) ;;
+      2)
+        menu_pick "Which caches should we scan?" "b back" \
+          "Everyday tools" "npm, Bun, pip, Homebrew… · recommended" \
+          "AI tools only" "Claude logs, VM bundles and Cursor" \
+          "Deep scan" "Everyday + AI, IDE, Xcode and browsers" \
+          "Docker only" "Prune unused data · keep volumes" \
+          "Full cache scan" "Deep + Docker and crash logs" || continue
+        case "$MENU_CHOICE" in
+          1) args=(-i) ;;
+          2) args=(--only ai -i) ;;
+          3) args=(--deep -i) ;;
+          4) args=(--only docker -i) ;;
+          5) args=(--all -i) ;;
+        esac ;;
+      3)
+        menu_directory || continue
+        args=(--projects "$MENU_DIR" -i)
+        menu_pick "How long since the last change?" "b back" \
+          "30+ days" "Older folders · recommended" \
+          "90+ days" "Long-idle projects only" \
+          "Any age" "Include recently changed folders" || continue
+        case "$MENU_CHOICE" in
+          1) args+=(--days 30) ;;
+          2) args+=(--days 90) ;;
+        esac
+        if confirm "Also include idle Python environments with a lockfile?"; then
+          args+=(--venvs)
+        fi ;;
+      4) menu_directory || continue; args=(--worktrees "$MENU_DIR") ;;
+      5) args=(--claude-tmp -i) ;;
+      6)
+        menu_pick "What would you like to inspect?" "b back" \
+          "Listening ports" "Show servers, ports and process IDs" \
+          "CPU & memory" "Snapshot of the busiest processes" \
+          "Dev processes" "Select processes to stop after review" || continue
+        case "$MENU_CHOICE" in
+          1) args=(ports) ;;
+          2) args=(top) ;;
+          3) args=(top --dev -i) ;;
+        esac ;;
+    esac
+    printf '\n  %s$ devpurge' "$C_DIM"
+    printf ' %q' "${args[@]}"
+    printf '%s\n' "$C_RESET"
+    # Isolate counters, working directory, traps and flags between scans.
+    DEVPURGE_GUIDED=1 "$BASH" "$0" "${args[@]}"
+    printf '\n  Enter for main menu · q quit > '
+    IFS= read -r reply || return 0
+    [[ "$reply" == [qQ] ]] && return 0
+  done
+}
+
+if [[ $# -eq 0 ]]; then
+  if [[ ! -t 0 || ! -t 1 ]]; then
+    usage
+    exit 0
+  fi
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  init_colors
+  guided_menu
+  exit 0
+fi
 
 # ── Argument Parsing ──────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -2766,18 +2925,40 @@ if [[ "${#MODULES_TO_RUN[@]}" -gt 0 ]]; then
     stop_spinner
 
     if [[ "${#TABLE_ROWS[@]}" -eq 0 ]]; then
+      DRY_RUN=0
       log_section "Caches & Toolchains"
       printf '  %sNothing to clean.%s\n' "${C_DIM}" "${C_RESET}"
     else
+      # One selection must describe the whole module that will actually run.
       local_sel=$(
         for row in "${TABLE_ROWS[@]}"; do
-          printf '%s\n' "$row"
-        done | sort -t'|' -k2,2rn | while IFS='|' read -r st kb name detail; do
-          [[ "$st" == "in_use" ]] && continue
-          mod_id=$(label_to_module "$name")
-          printf '%s\t%-14s %9s  %s\n' "$mod_id" "$name" "$(fmt_kb "$kb")" "$detail"
-        done | interactive_select "Select caches to purge" | awk '!seen[$0]++'
+          IFS='|' read -r st kb name detail <<< "$row"
+          [[ "$st" == reclaimable ]] || continue
+          printf '%s\t%s\t%s\n' "$(label_to_module "$name")" "$kb" "$detail"
+        done | awk -F'\t' '
+          { size[$1]+=$2; desc[$1]=desc[$1] (desc[$1] ? ", " : "") $3 }
+          END { for (m in size) printf "%.0f\t%s\t%s\n",size[m],m,desc[m] }
+        ' | sort -rn | while IFS=$'\t' read -r kb mod_id detail; do
+          size=$(fmt_kb "$kb")
+          [[ "$kb" == 0 ]] && size="unknown"
+          printf '%s\t%-12s %9s  %s\n' "$mod_id" "$mod_id" "$size" "$detail"
+        done | interactive_select "Select tools to clean" | awk '!seen[$0]++'
       )
+      if [[ -n "$local_sel" && "${DEVPURGE_GUIDED:-}" == 1 ]]; then
+        log_section "Selected for cleanup"
+        for row in "${TABLE_ROWS[@]}"; do
+          IFS='|' read -r st kb name detail <<< "$row"
+          [[ "$st" == reclaimable ]] || continue
+          grep -Fxq "$(label_to_module "$name")" <<< "$local_sel" || continue
+          size=$(fmt_kb "$kb")
+          [[ "$kb" == 0 ]] && size="unknown"
+          printf '  %-14s %9s  %s\n' "$name" "$size" "$detail"
+        done
+        if ! confirm "Permanently clean the selected tools?"; then
+          printf '  Cancelled. No caches cleaned.\n'
+          exit 0
+        fi
+      fi
 
       # Reset counters and run selected modules for real
       DRY_RUN=0

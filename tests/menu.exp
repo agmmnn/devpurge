@@ -1,0 +1,49 @@
+# Run with: expect tests/menu.exp
+# Exercise the numbered fallback under macOS Bash, isolated from real caches.
+set timeout 8
+set env(PATH) /usr/bin:/bin:/usr/sbin:/sbin
+set env(TERM) xterm-256color
+set env(NO_COLOR) 1
+set env(HOME) [exec mktemp -d]
+set cache [file join $env(HOME) .claude debug example]
+set artifact [file join $env(HOME) "sample project" node_modules example]
+foreach f [list $cache $artifact] {
+    file mkdir [file dirname $f]
+    set out [open $f w]
+    puts $out fixture
+    close $out
+}
+proc step {prompt keys} {
+    expect {
+        -exact $prompt {send -- $keys}
+        timeout {error "Missing prompt: $prompt"}
+        eof {error "Exited before: $prompt"}
+    }
+}
+spawn /bin/bash [file join [file dirname [info script]] .. devpurge]
+step "b exit" "\033\[B\r"
+step "Which caches" "b"
+step "b exit" "3"
+step "Folder " "/\r"
+step "refusing dangerous root" "~/sample project\r"
+step "Any age" "3"
+step "lockfile?" "\r"
+step "Enter numbers" "1\r"
+step "Permanently delete" "\r"
+step "Enter for main menu" "\r"
+if {![file exists $artifact]} {error "Cancelled artifact removed"}
+foreach answer {n y} {
+    step "b exit" "2"
+    step "AI tools only" "2"
+    step "Enter numbers" "1\r"
+    step "Selected for cleanup" ""
+    step "ai-caches" ""
+    step "Permanently clean" "$answer\r"
+    step "Enter for main menu" "\r"
+    if {[file exists $cache] != ($answer eq "n")} {error "Unexpected cache state after $answer"}
+}
+step "b exit" q
+expect eof
+if {[lindex [wait] 3] != 0} {error "Unexpected exit"}
+file delete -force $env(HOME)
+puts "Menu checks passed"
