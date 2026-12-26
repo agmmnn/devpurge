@@ -65,6 +65,9 @@ devpurge --discover
 # 🌿 Clean up stale, merged, clean git worktrees left behind by agentic coding
 devpurge --worktrees ~/Projects --dry-run
 
+# List temp files left by Claude Code sessions (can reach many GB)
+devpurge --claude-tmp --dry-run
+
 # 📁 Sweep stale project build & dependency folders untouched for 30+ days
 devpurge --projects ~/Projects --days 30 --dry-run
 
@@ -93,14 +96,15 @@ devpurge --all
 
 | Mode | Included Targets |
 | :--- | :--- |
-| **Default (safe caches)** | `npm`, `yarn`, `pnpm`, `bun`, `uv`, `pip`, `poetry`, `composer`, `brew`, `cargo`, `go`, `pod`, `deno`, `swiftpm`, `gradle` |
+| **Default (safe caches)** | `npm`, `node` (compile cache), `yarn`, `pnpm`, `bun`, `uv`, `pip`, `poetry`, `composer`, `brew`, `cargo`, `go`, `pod`, `deno`, `swiftpm`, `gradle` |
 | **`--ai`** | `ai` — Claude debug logs & MCP cache, Claude Desktop VM bundles, Cursor `Cache` / `CachedData` *(never touches logins, sessions, or transcripts)* |
-| **`--deep`** | Everything in `--ai` + `ide` (VS Code `CachedData`/`VSIXs`/`ShipIt`, JetBrains, `typescript`, `next-swc`), `playwright`, `headless` (stale headless Chrome profiles older than 24 hours and not in use), `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, unavailable simulators) |
+| **`--deep`** | Everything in `--ai` + `ide` (VS Code `CachedData`/`VSIXs`/`ShipIt`, JetBrains, `typescript`, `next-swc`), `playwright`, `headless` (stale headless Chrome profiles older than 24 hours and not in use), `electron` (`electron`, `electron-builder`, `node-gyp`), `xcode` (`DerivedData`, downloads, archive export leftovers older than 24 hours, unavailable simulators) |
 | **`--docker`** | Stopped containers, unused images, and build cache *(volumes stay safe unless `--docker-volumes` is passed)* |
 | **`--system`** | User crash & diagnostic reports *(and ASL logs via `sudo` only if present)* |
 | **`--projects <dir>`** | `node_modules`, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, Rust `target` *(verified via sibling `Cargo.toml`)*, and Swift `.build` *(verified via sibling `Package.swift`)*; respects `.devpurge-keep` |
 | **`--projects <dir> --venvs`** | Also `.venv` / `venv`, only with a `uv.lock` or `poetry.lock` alongside and when not in use *(others are kept and listed)* |
 | **`--worktrees <dir>`** | Secondary git worktrees that are **both clean and merged** *(dirty or unmerged worktrees are always kept)* |
+| **`--claude-tmp`** | Temp folders of Claude Code sessions that are **not open and untouched for 24 hours**. Folders that an open session mentions are kept. *(May hold files you never saved elsewhere: check the list first)* |
 | **Review (report-only)** | Automatically surfaces large items `devpurge` **never deletes**: Ollama/Hugging Face/LM Studio/Whisper models, Codex runtimes, Docker/OrbStack/Colima VMs, Android AVDs, Xcode Archives, iOS Simulator runtimes, Apple developer docs, Chrome's on-device AI model, Claude/Codex/Antigravity history, Cursor and T3 Code databases, TaskRecorder recordings, Wrangler local state (with `--projects`), `~/Downloads`. Each comes with a short hint on how to free it |
 
 ## 🛠️ Subcommands & Options
@@ -124,8 +128,9 @@ devpurge --all
 | `--venvs` | With `--projects`, also remove lockfile-backed Python virtualenvs that are not in use |
 | `--days <N>` | With `--projects`, only remove folders untouched for `N` days |
 | `--worktrees <dir>` | Remove clean, merged secondary git worktrees under `<dir>` |
+| `--claude-tmp` | List and remove temp files of idle Claude Code sessions, by project. Asks first; never part of `--all` |
 | `--exclude <path>` | Exclude a path and its subtree *(repeatable)* |
-| `--discover` | Read-only scan of largest folders under `~/Library/Caches` and `~/.cache` |
+| `--discover` | Read-only scan of largest items in `~/Library/Caches`, `~/.cache`, `/private/tmp` and your temp folder |
 | `--review` | Always show the report-only Review section |
 | `--json` | Emit machine-readable JSON output |
 | `--no-color` | Disable ANSI colors |

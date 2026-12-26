@@ -5,7 +5,7 @@
 
 set -uo pipefail
 
-VERSION="1.5.5"
+VERSION="1.6.0"
 
 # ── Colors (disabled automatically when not a TTY or in --json mode) ──────────
 USE_COLOR=1
@@ -83,6 +83,7 @@ DO_DOCKER_VOLUMES=0
 DO_SYSTEM=0
 DO_DISCOVER=0
 DO_REVIEW=0
+DO_CLAUDE_TMP=0
 SUBCMD=""
 KILL_FORCE=0
 KILL_PORTS=()
@@ -98,8 +99,8 @@ WORKTREES_DIR=""
 ONLY_LIST=""
 EXCLUDES=()
 
-DEFAULT_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle"
-ALL_MODULES="npm yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle ai ide playwright headless electron xcode docker system"
+DEFAULT_MODULES="npm node yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle"
+ALL_MODULES="npm node yarn pnpm bun uv pip poetry composer brew cargo go pod deno swiftpm gradle ai ide playwright headless electron xcode docker system"
 
 TOTAL_ESTIMATED_KB=0
 CLEANED_COUNT=0
@@ -129,8 +130,8 @@ Usage:
 
 Default (no flags):
   Cleans safe, re-downloadable caches only:
-    npm, yarn, pnpm, bun, uv, pip, poetry, composer, brew, cargo, go, pod,
-    deno, swiftpm, gradle
+    npm, node, yarn, pnpm, bun, uv, pip, poetry, composer, brew, cargo, go,
+    pod, deno, swiftpm, gradle
   Never deletes project folders, git worktrees, or Docker volumes unless asked.
 
 Subcommands:
@@ -158,14 +159,16 @@ Options:
       --docker-volumes      Also prune unused Docker volumes (requires --docker; DESTRUCTIVE)
       --system              Clean user crash/diagnostic logs (and ASL logs if present)
       --all                 Run defaults + --deep + --docker + --system
-                            (excludes --projects, --worktrees, and --docker-volumes)
+                            (excludes --projects, --worktrees, --claude-tmp, and --docker-volumes)
       --projects <dir>      Clean build/dep dirs under <dir> (respects .devpurge-keep)
       --venvs               With --projects, also remove .venv/venv dirs that have a uv.lock or
                             poetry.lock next to them and are not in use
       --days <N>            With --projects, only clean dirs untouched for N days (default: 0)
       --worktrees <dir>     Detect & remove clean, merged secondary git worktrees under <dir>
+      --claude-tmp          List & remove temp files of Claude Code sessions that are not open
+                            and untouched for 24 hours (may hold files you never saved)
       --exclude <path>      Exclude a path and its subtree (repeatable)
-      --discover            Read-only scan of largest caches under ~/Library/Caches & ~/.cache
+      --discover            Read-only scan of largest items in ~/Library/Caches, ~/.cache & temp dirs
       --review              Show large non-deleted items (models, VMs, archives, Downloads)
       --json                Emit machine-readable JSON output
       --no-color            Disable ANSI colors
@@ -183,6 +186,7 @@ Examples:
   devpurge --projects ~/Documents/Github -i
   devpurge --projects ~/Documents/Github --venvs --dry-run
   devpurge --worktrees ~/Projects --dry-run
+  devpurge --claude-tmp --dry-run
   devpurge top
   devpurge top --dev -i
   devpurge top --watch
@@ -342,6 +346,29 @@ path_in_use() {
   [[ -n "$IN_USE_FILE" && -s "$IN_USE_FILE" ]] || return 0
   real=$(cd "$dir" 2>/dev/null && pwd -P) || return 0
   grep -qF -e "$dir/" -e "$real/" "$IN_USE_FILE"
+}
+
+# The user's private temp folder (/private/var/folders/.../T), resolved. Prints
+# nothing if it is not a real folder owned by the user.
+user_temp_dir() {
+  local dir
+  dir=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || return 0
+  [[ -n "$dir" && -d "$dir" && -O "$dir" ]] || return 0
+  (cd "$dir" 2>/dev/null && pwd -P) || true
+}
+
+# Epoch of the newest change (content or metadata) anywhere under a directory.
+# Fails if any part of it cannot be read.
+newest_change() {
+  find "$1" -exec /usr/bin/stat -f '%m %c' {} + 2>/dev/null |
+    awk '{ if ($1 > n) n = $1; if ($2 > n) n = $2 } END { if (!n) exit 1; print n }'
+}
+
+# True only if nothing under the directory changed in the last 24 hours
+is_idle_dir() {
+  local newest
+  newest=$(newest_change "$1") || return 1
+  [[ "$newest" =~ ^[0-9]+$ ]] && (( $(date +%s) - newest > 86400 ))
 }
 
 remove_target() {
@@ -748,6 +775,14 @@ mod_npm() {
   else
     log_warn "npm" "npm cache clean failed"
   fi
+}
+
+# V8 compile cache that Node tools share; Node rebuilds it on the next run
+mod_node() {
+  local tmp
+  tmp=$(user_temp_dir)
+  clean_paths "node" "Node compile cache in the temp folder" \
+    ${tmp:+"$tmp/node-compile-cache"}
 }
 
 mod_yarn() {
@@ -1207,6 +1242,20 @@ mod_xcode() {
     "$HOME/Library/Developer/Xcode/DerivedData" \
     "$HOME/Library/Caches/com.apple.dt.Xcode/Downloads"
 
+  # Working copies that archive exports leave behind
+  local tmp stale=() d
+  tmp=$(user_temp_dir)
+  if [[ -n "$tmp" ]]; then
+    snapshot_in_use
+    while IFS= read -r -d '' d; do
+      path_in_use "$d" && continue
+      is_idle_dir "$d" || continue
+      stale+=("$d")
+    done < <(find "$tmp" -mindepth 1 -maxdepth 1 -type d -name "XcodeDistPipeline.*" -print0 2>/dev/null)
+  fi
+  clean_paths "xcode-temp" "${#stale[@]} old archive export folder(s)" \
+    ${stale[@]+"${stale[@]}"}
+
   if command -v xcrun >/dev/null 2>&1 && xcrun simctl help >/dev/null 2>&1; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       log_dry "simulators" "unavailable iOS simulators" 0
@@ -1660,6 +1709,186 @@ clean_worktrees() {
   log_ok "worktrees" "removed $removed worktree(s), freed ~$(fmt_kb "$total_kb")" "$total_kb"
 }
 
+# ── Claude Code Session Temp Files ────────────────────────────────────────────
+claude_tmp_root() {
+  printf '/private/tmp/claude-%s' "$(id -u)"
+}
+
+# Names of temp folders that open Claude Code sessions use: their own session ID,
+# plus every scratchpad their transcript mentions, because a session can go on
+# using the scratchpad of an earlier one. Fails if open sessions can't be determined.
+claude_open_names() {
+  local root="$1" conf="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" f pid sid t live=0
+  for f in "$conf"/sessions/*.json; do
+    [[ -f "$f" ]] || continue
+    pid=$(basename "$f" .json)
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || continue
+    sid=$(sed -nE 's/.*"sessionId" *: *"([0-9a-f-]{36})".*/\1/p' "$f" | head -n 1)
+    [[ -n "$sid" ]] || return 1
+    live=1
+    printf '%s\n' "$sid"
+    for t in "$conf"/projects/*/"$sid".jsonl; do
+      [[ -f "$t" ]] || continue
+      ROOT="$root" LC_ALL=C perl -ne \
+        'while (m{\Q$ENV{ROOT}\E/s/(\d+)}g) { print "$1\n" unless $seen{$1}++ }' "$t" || return 1
+    done
+  done
+  [[ "$live" -eq 1 ]] || ! pgrep -x claude >/dev/null 2>&1
+}
+
+# Lines of "scratchpad ID<TAB>transcript" for every session that owns a scratchpad
+claude_scratch_owners() {
+  local root="$1" conf="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  # perl, not grep: transcripts can add up to several GB
+  find "$conf/projects" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' ! -name $'*\n*' -print0 2>/dev/null |
+    ROOT="$root" LC_ALL=C xargs -0 perl -ne \
+      'while (m{"scratchpadDirectory":"\Q$ENV{ROOT}\E/s/(\d+)}g) { print "$1\t$ARGV\n" unless $seen{$1}++ }' 2>/dev/null || true
+}
+
+# Project folder recorded in a transcript, safe to print
+claude_transcript_project() {
+  local cwd
+  cwd=$(LC_ALL=C grep -oE -m 1 '"cwd":"[^"]+"' "$1" 2>/dev/null | head -n 1 | sed -E 's/^"cwd":"(.*)"$/\1/' | LC_ALL=C tr -d '[:cntrl:]')
+  [[ -n "$cwd" ]] && short_path "$cwd"
+}
+
+clean_claude_tmp() {
+  local root
+  root=$(claude_tmp_root)
+  # /private/tmp is shared by all users: only trust a real folder that is ours
+  if [[ -L "$root" || ! -d "$root" || ! -O "$root" ]]; then
+    log_skip "claude-tmp" "no Claude Code temp files"
+    return 0
+  fi
+
+  start_spinner "Scanning Claude Code temp files..."
+  local open_names
+  if ! open_names=$(claude_open_names "$root"); then
+    stop_spinner
+    log_in_use "claude-tmp" "kept: can't tell which Claude Code sessions are open"
+    return 0
+  fi
+  snapshot_in_use
+
+  local cand_file kept_file owners="" d name kb newest now reason project t rest
+  cand_file=$(mktemp)
+  kept_file=$(mktemp)
+  now=$(date +%s)
+  while IFS= read -r -d '' d; do
+    name=$(basename "$d")
+    [[ "$name" =~ ^([0-9]+|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$ ]] || continue
+    kb=$(dir_kb "$d")
+    [[ "$kb" -gt 0 ]] || continue
+    is_excluded "$d" && continue
+    reason=""
+    newest=$(newest_change "$d") || { newest=0; reason="can't be read fully"; }
+    if grep -Fxq -e "$name" <<< "$open_names" || path_in_use "$d"; then
+      reason="in use or mentioned by an open session"
+    elif [[ -z "$reason" ]] && (( now - newest <= 86400 )); then
+      reason="changed in the last 24 hours"
+    fi
+    if [[ -n "$reason" ]]; then
+      printf '%s\t%s\t%s\t%s\n' "$kb" "$d" "$newest" "$reason" >> "$kept_file"
+    else
+      printf '%s\t%s\t%s\t\n' "$kb" "$d" "$newest" >> "$cand_file"
+    fi
+  done < <(
+    find "$root/s" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null
+    find "$root" -mindepth 2 -maxdepth 2 -type d -path "$root/-*" -print0 2>/dev/null
+  )
+
+  # Finding the project means reading transcripts: only do it if there is something to show
+  if [[ -s "$cand_file" || -s "$kept_file" ]]; then
+    owners=$(claude_scratch_owners "$root")
+  fi
+  stop_spinner
+
+  local shown_file total_kb=0 count=0 kept_count=0 line file
+  shown_file=$(mktemp)
+  for file in "$cand_file" "$kept_file"; do
+    while IFS=$'\t' read -r kb d newest reason; do
+      name=$(basename "$d")
+      t=$(awk -F'\t' -v id="$name" '$1 == id { print $2; exit }' <<< "$owners")
+      if [[ -z "$t" ]]; then
+        for rest in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$name".jsonl; do
+          [[ -f "$rest" ]] && t="$rest"
+        done
+      fi
+      project=""
+      [[ -n "$t" ]] && project=$(claude_transcript_project "$t")
+      # Older layout: the parent folder is named after the project path
+      rest=$(basename "$(dirname "$d")")
+      [[ -z "$project" && "$rest" == -* ]] && project=$(LC_ALL=C tr -d '[:cntrl:]' <<< "$rest")
+      line="${project:-unknown project}, last changed $(date -r "$newest" '+%Y-%m-%d %H:%M')"
+      if [[ -n "$reason" ]]; then
+        kept_count=$((kept_count + 1))
+        add_json_item "claude-tmp" "in_use" "$kb" "$d ($line; $reason)"
+        if [[ "$JSON_OUTPUT" -eq 0 ]] && [[ "$kb" -ge 1024 || "$VERBOSE" -eq 1 ]]; then
+          printf '  %s%9s  %s  %s (kept: %s)%s\n' "${C_DIM}" "$(fmt_kb "$kb")" "$name" "$line" "$reason" "${C_RESET}"
+        fi
+      else
+        count=$((count + 1))
+        total_kb=$((total_kb + kb))
+        printf '%s\t%s\t%s\n' "$d" "$kb" "$name  $line" >> "$shown_file"
+        if [[ "$JSON_OUTPUT" -eq 0 ]]; then
+          printf '  %s%9s%s  %s  %s\n' "${C_YELLOW}" "$(fmt_kb "$kb")" "${C_RESET}" "$name" "$line"
+        fi
+      fi
+    done < <(sort -rn "$file")
+  done
+  rm -f "$cand_file" "$kept_file"
+
+  if [[ "$count" -eq 0 ]]; then
+    rm -f "$shown_file"
+    log_skip "claude-tmp" "nothing idle for 24 hours ($kept_count in use or recent)"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    rm -f "$shown_file"
+    record_kb "$total_kb"
+    log_dry "claude-tmp" "would remove temp files of $count session(s) (~$(fmt_kb "$total_kb"))" "$total_kb"
+    return 0
+  fi
+
+  local chosen
+  if [[ "$INTERACTIVE" -eq 1 ]]; then
+    chosen=$(while IFS=$'\t' read -r d kb line; do
+      printf '%s\t%9s  %s\n' "$d" "$(fmt_kb "$kb")" "$line"
+    done < "$shown_file" | interactive_select "Select Claude Code temp files to remove")
+  else
+    chosen=$(cut -f1 "$shown_file")
+    confirm "Remove temp files of $count Claude Code session(s) (~$(fmt_kb "$total_kb"))? Files not saved elsewhere are lost" || chosen=""
+  fi
+  rm -f "$shown_file"
+  if [[ -z "$chosen" ]]; then
+    log_skip "claude-tmp" "cancelled by user"
+    return 0
+  fi
+
+  # The prompt may have been open for a while: check again right before removing
+  if ! open_names=$(claude_open_names "$root"); then
+    log_in_use "claude-tmp" "kept: can't tell which Claude Code sessions are open"
+    return 0
+  fi
+  snapshot_in_use
+  local removed=0 freed_kb=0 after_kb
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    if grep -Fxq -e "$(basename "$d")" <<< "$open_names" || path_in_use "$d" || ! is_idle_dir "$d"; then
+      continue
+    fi
+    kb=$(dir_kb "$d")
+    remove_target "$d"
+    after_kb=$(dir_kb "$d")
+    freed_kb=$((freed_kb + kb - after_kb))
+    [[ -e "$d" ]] || removed=$((removed + 1))
+  done <<< "$chosen"
+  record_kb "$freed_kb"
+  local verb="removed"
+  [[ "$USE_TRASH" -eq 1 ]] && verb="trashed"
+  log_ok "claude-tmp" "$verb temp files of $removed session(s), ~$(fmt_kb "$freed_kb")" "$freed_kb"
+}
+
 # ── Review Section (Report-Only — NEVER deleted, sorted largest-first) ────────
 show_review() {
   local as="$HOME/Library/Application Support"
@@ -1707,6 +1936,9 @@ show_review() {
       entries+=("TaskRecorder recording${t}$p${t}51200${t}Delete it if you no longer need the recording")
     fi
   done
+  if [[ "$DO_CLAUDE_TMP" -eq 0 ]]; then
+    entries+=("Claude Code temp files${t}$(claude_tmp_root)${t}51200${t}devpurge --claude-tmp --dry-run lists them by project")
+  fi
   entries+=(${PROJECT_NOTES[@]+"${PROJECT_NOTES[@]}"})
 
   local tmp_rev
@@ -1743,52 +1975,43 @@ show_review() {
 }
 
 # ── Discover Mode (Read-Only Disk Overview) ───────────────────────────────────
+# Print the 10 largest items of a folder that belong to the user
+discover_top() {
+  local title="$1" label="$2" dir="$3" list sz path sc bar max_kb
+  [[ -d "$dir" ]] || return 0
+  start_spinner "Scanning $title..."
+  list=$(mktemp)
+  find "$dir/" -mindepth 1 -maxdepth 1 -user "$(id -u)" ! -name $'*\n*' ! -name $'*\t*' \
+    -exec du -sk {} + 2>/dev/null | sort -rn | head -n 10 | sed "s#//#/#" > "$list" || true
+  stop_spinner
+  max_kb=$(head -n 1 "$list" | awk '{print $1+0}')
+  if [[ "${max_kb:-0}" -gt 0 ]]; then
+    log_section "Top $title"
+    while IFS=$'\t' read -r sz path; do
+      [[ -n "$sz" && -n "$path" ]] || continue
+      add_json_review "$label$(basename "$path")" "$path" "$sz"
+      if [[ "$JSON_OUTPUT" -eq 0 ]]; then
+        sc=$(size_color "$sz")
+        bar=$(render_bar "$sz" "$max_kb")
+        printf '  %s%9s%s  %s%s%s  %s\n' "$sc" "$(fmt_kb "$sz")" "${C_RESET}" "$sc" "$bar" "${C_RESET}" "$(short_path "$path")"
+      fi
+    done < "$list"
+  fi
+  rm -f "$list"
+}
+
 run_discover() {
   if [[ "$JSON_OUTPUT" -eq 0 ]]; then
     printf '\n%sdevpurge v%s%s  %s DISCOVER %s %s(read-only)%s\n' \
       "${C_BOLD}" "$VERSION" "${C_RESET}" "${C_BG_CYAN}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
   fi
 
-  start_spinner "Scanning ~/Library/Caches and ~/.cache..."
-  local lib_tmp cache_tmp
-  lib_tmp=$(mktemp)
-  cache_tmp=$(mktemp)
-  du -sk "$HOME"/Library/Caches/* 2>/dev/null | sort -rn | head -n 10 > "$lib_tmp" || true
-  if [[ -d "$HOME/.cache" ]]; then
-    du -sk "$HOME"/.cache/* 2>/dev/null | sort -rn | head -n 10 > "$cache_tmp" || true
-  fi
-  stop_spinner
-
-  local sz path sc bar max_kb
-  log_section "Top ~/Library/Caches"
-  max_kb=$(head -n 1 "$lib_tmp" | awk '{print $1+0}')
-  [[ "$max_kb" -le 0 ]] && max_kb=1
-  while IFS=$'\t' read -r sz path; do
-    [[ -n "$sz" && -n "$path" ]] || continue
-    add_json_review "Library/Caches/$(basename "$path")" "$path" "$sz"
-    if [[ "$JSON_OUTPUT" -eq 0 ]]; then
-      sc=$(size_color "$sz")
-      bar=$(render_bar "$sz" "$max_kb")
-      printf '  %s%9s%s  %s%s%s  %s\n' "$sc" "$(fmt_kb "$sz")" "${C_RESET}" "$sc" "$bar" "${C_RESET}" "$(short_path "$path")"
-    fi
-  done < "$lib_tmp"
-  rm -f "$lib_tmp"
-
-  if [[ -s "$cache_tmp" ]]; then
-    log_section "Top ~/.cache"
-    max_kb=$(head -n 1 "$cache_tmp" | awk '{print $1+0}')
-    [[ "$max_kb" -le 0 ]] && max_kb=1
-    while IFS=$'\t' read -r sz path; do
-      [[ -n "$sz" && -n "$path" ]] || continue
-      add_json_review ".cache/$(basename "$path")" "$path" "$sz"
-      if [[ "$JSON_OUTPUT" -eq 0 ]]; then
-        sc=$(size_color "$sz")
-        bar=$(render_bar "$sz" "$max_kb")
-        printf '  %s%9s%s  %s%s%s  %s\n' "$sc" "$(fmt_kb "$sz")" "${C_RESET}" "$sc" "$bar" "${C_RESET}" "$(short_path "$path")"
-      fi
-    done < "$cache_tmp"
-  fi
-  rm -f "$cache_tmp"
+  local tmp
+  tmp=$(user_temp_dir)
+  discover_top "~/Library/Caches" "Library/Caches/" "$HOME/Library/Caches"
+  discover_top "~/.cache" ".cache/" "$HOME/.cache"
+  discover_top "/private/tmp" "/private/tmp/" "/private/tmp"
+  [[ -n "$tmp" ]] && discover_top "user temp folder" "temp/" "$tmp"
 
   show_review
 }
@@ -2303,6 +2526,7 @@ build_apply_hint() {
   [[ "$DO_VENVS" -eq 1 ]] && cmd+=" --venvs"
   [[ "$PROJECTS_DAYS" -gt 0 ]] && cmd+=" --days $PROJECTS_DAYS"
   [[ -n "$WORKTREES_DIR" ]] && cmd+=" --worktrees $(short_path "$WORKTREES_DIR")"
+  [[ "$DO_CLAUDE_TMP" -eq 1 ]] && cmd+=" --claude-tmp"
   [[ "$USE_TRASH" -eq 1 ]] && cmd+=" --trash"
   printf '%s' "$cmd"
 }
@@ -2379,6 +2603,7 @@ while [[ $# -gt 0 ]]; do
       WORKTREES_DIR="$2"; shift 2 ;;
     --worktrees=*)
       WORKTREES_DIR="${1#*=}"; shift ;;
+    --claude-tmp)       DO_CLAUDE_TMP=1; shift ;;
     --exclude)
       [[ $# -lt 2 ]] && { echo "Error: --exclude requires a path" >&2; exit 1; }
       add_exclude "$2"; shift 2 ;;
@@ -2482,7 +2707,7 @@ if [[ -n "$ONLY_LIST" ]]; then
     fi
     MODULES_TO_RUN+=("$m")
   done
-elif [[ ( -n "$PROJECTS_DIR" || -n "$WORKTREES_DIR" ) && "$DO_AI" -eq 0 && "$DO_DEEP" -eq 0 && "$DO_DOCKER" -eq 0 && "$DO_SYSTEM" -eq 0 ]]; then
+elif [[ ( -n "$PROJECTS_DIR" || -n "$WORKTREES_DIR" || "$DO_CLAUDE_TMP" -eq 1 ) && "$DO_AI" -eq 0 && "$DO_DEEP" -eq 0 && "$DO_DOCKER" -eq 0 && "$DO_SYSTEM" -eq 0 ]]; then
   :
 else
   for m in $DEFAULT_MODULES; do
@@ -2507,7 +2732,7 @@ label_to_module() {
   case "$1" in
     ai-caches)    echo "ai" ;;
     ide-caches)   echo "ide" ;;
-    xcode-caches|simulators) echo "xcode" ;;
+    xcode-caches|xcode-temp|simulators) echo "xcode" ;;
     user-logs|asl-logs)      echo "system" ;;
     *)            echo "$1" ;;
   esac
@@ -2603,6 +2828,11 @@ fi
 if [[ -n "$WORKTREES_DIR" ]]; then
   log_section "Git Worktrees"
   clean_worktrees "$WORKTREES_DIR"
+fi
+
+if [[ "$DO_CLAUDE_TMP" -eq 1 ]]; then
+  log_section "Claude Code Temp Files"
+  clean_claude_tmp
 fi
 
 if [[ "$DRY_RUN" -eq 1 || "$DO_REVIEW" -eq 1 ]]; then
